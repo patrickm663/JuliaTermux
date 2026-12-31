@@ -77,6 +77,20 @@ To reproduce the timing comparison, run `julia --project=. scripts/session_laten
 
 The timer starts inside Julia, excluding process launch. Another Julia workload was active on the phone, so timings are illustrative. Reusing a process avoids repeating setup work. This example does not establish a speedup for an already compiled solver or for other projects.
 
-## System image assessment
+## Optional SciML system image
 
-Cached imports took under two seconds. A system image experiment should therefore include representative solve and differentiation calls and measure time to a correct first result. Import timing alone misses most of the remaining cost. PackageCompiler was absent from the local package cache. The default clang targets Android while this Julia uses glibc. Check the linker and runtime compatibility in an isolated build before adopting any custom image. No custom image was installed.
+The image targets this phone's native CPU and Julia installation. It embeds the pinned OrdinaryDiffEqTsit5, SciMLBase and ForwardDiff packages and the DecayLab module. The compiler uses a separate environment under `sysimage/`. The build selects the AArch64 Linux target for Clang and LLD so that the image links to the glibc Julia runtime. It requires the Termux wake-lock commands and the local Julia wrapper.
+
+Run these commands from the repository root to build the image, open an interactive session and compare startup times. The build runs a checked batch before replacing an existing image.
+
+```sh
+mkdir -p logs
+bash sysimage/build.sh > logs/image-build.log 2>&1
+bash sysimage/start.sh
+```
+
+Inside the session, run `DecayLab.check();` or `DecayLab.fit(0.6)`. Exit Julia before running `python3 sysimage/compare.py` from the shell. Results go to `logs/image-comparison.csv`.
+
+Keep this image specific to this project. Embedded versions take precedence over a different project's package selections. Rebuild after changing Julia, the CPU target, dependencies or model. The launcher checks the wrapper, project files and model source against build-time checksums. It cannot detect every change to an underlying runtime. Ordinary `julia` sessions still use the stock image.
+
+The comparison starts six independent two-thread Julia processes with startup files disabled and one BLAS thread. The timer starts before process launch and stops when Julia signals that the analytic checks and 256 synthetic fits succeeded. Each process repeats that batch five times. The script compares all fitted rates against the first stock process with an absolute tolerance of 1e-8. It reports the peak RSS for each process, excluding image construction.
