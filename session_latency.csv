@@ -1,0 +1,2 @@
+julia,threads,first_s,repeat1_s,repeat2_s,repeat3_s,repeat4_s,repeat5_s,median_repeat_s,peak_mib
+1.13.6,2,19.88872154,0.409883077,0.457006231,0.407965231,0.416083385,0.391917615,0.409883077,492.9765625
