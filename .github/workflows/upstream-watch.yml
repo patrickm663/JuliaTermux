@@ -1,0 +1,94 @@
+name: LuxLib upstream watch
+
+on:
+  schedule:
+    # Monday at 08:17 in South Africa.
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: luxlib-watch-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    outputs:
+      version: ${{ steps.probe.outputs.version }}
+      review: ${{ steps.probe.outputs.review }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+      - name: Test patcher compatibility cases
+        run: python3 -B -m unittest -v test_luxlib
+      - name: Fetch registered LuxLib versions
+        run: |
+          mkdir -p logs
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/JuliaRegistries/General/master/L/LuxLib/Versions.toml -o logs/Versions.toml
+      - name: Patch and load the latest stable LuxLib
+        id: probe
+        env:
+          JULIA_PKG_PRECOMPILE_AUTO: '0'
+          JULIA_NUM_PRECOMPILE_TASKS: '2'
+          JULIA_LOAD_PATH: '@:@stdlib'
+        run: |
+          julia --startup-file=no scripts/check_upstream.jl logs/Versions.toml >logs/probe.log 2>&1 || {
+            tail -n 30 logs/upstream-pkg.log 2>/dev/null || true
+            tail -n 40 logs/probe.log
+            exit 1
+          }
+          tail -n 8 logs/probe.log
+      - name: Summarise the release check
+        if: always()
+        env:
+          VERSION: ${{ steps.probe.outputs.version }}
+          REVIEW: ${{ steps.probe.outputs.review }}
+        run: |
+          echo "LuxLib release tested — ${VERSION:-unresolved}" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$REVIEW" == true ]]; then
+            echo "::warning::The CPU fallback was skipped. Review upstream CPU detection on Termux."
+          fi
+
+  notify:
+    needs: check
+    if: >-
+      always() && github.event_name == 'schedule' &&
+      (needs.check.result == 'failure' || needs.check.outputs.review == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or refresh the watch issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESULT: ${{ needs.check.result }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          title="LuxLib upstream watch needs review"
+          reason="The CPU fallback was skipped. Check whether upstream handles restricted Android CPU access."
+          if [[ "$RESULT" == failure ]]; then
+            reason="The release check failed. Inspect the run for setup, dependency, patch or runtime errors."
+          fi
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          body=$(printf '%s\n\nLuxLib version — %s\n\n[View workflow run](%s)' "$reason" "${VERSION:-unresolved}" "$url")
+          endpoint="repos/$GH_REPO/issues"
+          issue=$(gh api --paginate "$endpoint?state=open&per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and .title == "LuxLib upstream watch needs review" and (.pull_request | not)) | .number' | sed -n '1p')
+          if [[ -n "$issue" ]]; then
+            gh api --silent --method PATCH "$endpoint/$issue" -f body="$body"
+          else
+            gh api --silent --method POST "$endpoint" -f title="$title" -f body="$body"
+          fi
