@@ -183,14 +183,15 @@ JULIA_TERMUX_CPUINFO_SHIM=1 julia -e 'println(Sys.cpu_info()[1])'
 python3 -B -m unittest discover -s shim -p 'test_*.py' -v
 ```
 
-## Optional Zig toolkit (`zig-glibc-cc` and `--trim=safe` AOT)
+## Optional Zig toolkit (`zig-glibc-cc`, `juliac-termux`, and `daemon_probe`)
 
-Termux's system `clang` targets Android bionic, which conflicts with glibc Julia. [zig/](zig/) wraps `zig cc` / `zig c++` for `aarch64-linux-gnu.2.28` (`cortex_a76`) and ships a working AOT trimming demo:
+Termux's system `clang` targets Android bionic, which conflicts with glibc Julia. [zig/](zig/) wraps `zig cc` / `zig c++` for `aarch64-linux-gnu.2.28` (`cortex_a76`) and ships two reusable utilities:
 
 - **`zig-glibc-cc` / `zig-glibc-c++`** — compile C/C++ shared libraries for `ccall` or embed `libjulia.so.1.13` without bionic ABI clashes.
-- **`build_trim_demo.sh` (`trim_demo.jl`)** — compiles a standalone `--trim=safe` Julia 1.13.6 RK4 executable via Julia's bundled `juliac-buildscript.jl` and links it with `zig-glibc-cc` (`-Wl,--whole-archive`, `-Wl,--export-dynamic`, `-ljulia -ljulia-internal`). Verified on Termux: **2.3 MiB** archive, **1.7 MiB** executable, **`abs_err = 3.05e-16`**, median launch-to-result **115.03 ms** (runs: `104.01`, `115.03`, `271.57 ms`).
+- **`juliac-termux` (`--exe` / `--lib`)** — reusable CLI around Julia 1.13.6's bundled `juliac-buildscript.jl` and `zig-glibc-cc` (`-Wl,--whole-archive`, `-Wl,--export-dynamic`, `-ljulia -ljulia-internal`, `patchelf`). Verified on Termux via `build_trim_demo.sh` (`--trim=safe` RK4 executable: **2.3 MiB** archive, **1.7 MiB** executable, **`abs_err = 3.05e-16`**, median **115.03 ms**) and `--lib` (`trim_lib_demo.jl` linked from a standalone glibc C driver).
+- **`daemon_probe.zig` (`build_daemon_probe.sh`)** — static `aarch64-linux-musl` Unix-socket status and `/proc/meminfo` probe (**107 KiB** binary, zero `patchelf`). Measured median runtime: **3.55 ms** (`3.63 ms` with `--mem --json`) vs **599.79 ms** for `python3 -B julia_mcp_server.py --daemon-status` (**168.8× faster**). Used automatically by `scripts/doctor.py` when built at `~/.local/bin/julia-daemon-probe`.
 
-For zero-TTFX numeric CSV loading without `CSV.jl`/`DataFrames.jl`, see the companion package [`patrickm663/FastCSV.jl`](https://github.com/patrickm663/FastCSV.jl) — a zero-dependency streaming Zig CSV loader (199 ms / 6.1 MiB vs 496 ms / 110.2 MiB pure Julia on a 100k×8 CSV):
+For zero-TTFX numeric CSV loading and writing without `CSV.jl`/`DataFrames.jl`, see the companion package [`patrickm663/FastCSV.jl`](https://github.com/patrickm663/FastCSV.jl) (v0.2: SIMD + `mmap` + multithreading + `write_matrix` — **74.9 ms / 6.1 MiB** read with 2 threads and **115.5 ms / 3 KiB** write on a 100k×8 CSV vs **365.8 ms / 110.2 MiB** and **483.5 ms / 329.6 MiB** pure Julia):
 
 ```julia
 using Pkg
@@ -199,6 +200,7 @@ Pkg.build("FastCSV")
 ```
 
 ```sh
+bash zig/build_daemon_probe.sh
 python3 -B -m unittest discover -s zig -p 'test_*.py' -v
 bash zig/build_trim_demo.sh   # optional (~30 s)
 ```
@@ -213,7 +215,7 @@ JuliaTermux/
 ├── launcher/                  # update-julia.sh, defaults.sh, configure.py, check.sh, verify.sh
 ├── luxlib/                    # apply_luxlib.py, test_luxlib.py, cpu.jl, upstream watch helpers
 ├── shim/                      # Optional Zig glibc uv_cpu_info shim & ccall test
-├── zig/                       # zig-glibc-cc/c++, --trim=safe AOT demo & tests
+├── zig/                       # zig-glibc-cc/c++, juliac-termux, daemon_probe, AOT demos & tests
 ├── patches/
 │   ├── LuxLib-1.16.0/         # Historical LuxLib diffs
 │   └── agent-skills/          # Canonical patches for ~/.agents (patrickm663/agent-skills)
