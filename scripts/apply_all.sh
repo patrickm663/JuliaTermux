@@ -45,6 +45,10 @@ if [[ "$VERIFY" -eq 1 ]]; then
   python3 -B -m unittest discover -s luxlib -p 'test_*.py' -v > logs/test-luxlib.log 2>&1
   tail -n 5 logs/test-luxlib.log
 
+  echo "==> Running new_project scaffolder tests"
+  python3 -B -m unittest -v scripts/test_new_project.py > logs/test-new-project.log 2>&1
+  tail -n 5 logs/test-new-project.log
+
   if [[ "$HAS_AGENTS" -eq 1 ]]; then
     echo "==> Verifying ~/.agents patch round-trip"
     python3 -B scripts/apply_agent_skills.py verify

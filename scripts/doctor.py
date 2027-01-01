@@ -227,10 +227,48 @@ def check_depot(measure_size: bool) -> None:
             size_mib = int(res.stdout.split()[0])
             size_gib = size_mib / 1024.0
             level = "WARN" if size_gib > 4.0 else "OK"
-            hint = " (consider running Pkg.gc())" if size_gib > 4.0 else ""
+            hint = " (consider running quiet_pkg.jl gc)" if size_gib > 4.0 else ""
             report(level, "julia depot size", f"{size_gib:.2f} GiB at {depot}{hint}")
         else:
             report("WARN", "julia depot size", "du failed")
+
+        for sub in ("compiled", "artifacts", "packages"):
+            sub_dir = depot / sub
+            if not sub_dir.is_dir():
+                continue
+            sr = subprocess.run(["du", "-sm", str(sub_dir)], capture_output=True, text=True, timeout=60, check=False)
+            if sr.returncode == 0 and sr.stdout.strip():
+                mib = int(sr.stdout.split()[0])
+                report("OK", f"depot {sub}", f"{mib} MiB")
+
+        for label, target in (("artifacts", depot / "artifacts"), ("compiled/v1.13", depot / "compiled" / "v1.13")):
+            if not target.is_dir():
+                continue
+            children = [p for p in target.iterdir() if p.is_dir()]
+            if not children:
+                continue
+            dr = subprocess.run(
+                ["du", "-sm", *map(str, children)],
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+            if dr.returncode == 0 and dr.stdout.strip():
+                entries = []
+                for line in dr.stdout.splitlines():
+                    parts = line.split("\t", 1)
+                    if len(parts) == 2 and parts[0].strip().isdigit():
+                        entries.append((int(parts[0].strip()), Path(parts[1]).name))
+                entries.sort(reverse=True)
+                top = ", ".join(f"{name[:16]}={mib}M" for mib, name in entries[:5])
+                if top:
+                    report("OK", f"top {label}", top)
+
+        research_dir = Path.home() / "research"
+        if research_dir.is_dir():
+            manifests = sorted(
+                list(research_dir.glob("*/Manifest.toml"))
+                + list(research_dir.glob("*/*/Manifest.toml"))
+            )
+            report("OK", "reusable local manifests", f"{len(manifests)} under {research_dir}")
 
 
 def probe_julia() -> None:
