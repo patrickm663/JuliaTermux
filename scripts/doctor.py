@@ -342,7 +342,7 @@ def probe_julia() -> None:
         return
     line = res.stdout.strip().splitlines()[-1]
     ver, threads, blas, img, pre, arena, nmark, nsweep, heap, revise = line.split("|")
-    expected = ("2", "1", "1", "1", "2", "2", "0", "1500")
+    expected = ("2", "1", "2", "1", "2", "2", "0", "1500")
     actual = (threads, blas, img, pre, arena, nmark, nsweep, heap)
     detail = (
         f"Julia={ver} threads={threads} blas={blas} img={img} precompile={pre} "

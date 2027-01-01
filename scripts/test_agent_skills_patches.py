@@ -275,9 +275,9 @@ class LiveJuliaIntegrationTests(unittest.TestCase):
             timeout=120,
             check=True,
         )
-        self.assertEqual(proc.stdout.strip(), "1,1,2")
+        self.assertEqual(proc.stdout.strip(), "1,2,2")
         self.assertIn("blas_threads=1", proc.stderr)
-        self.assertIn("image_threads=1", proc.stderr)
+        self.assertIn("image_threads=2", proc.stderr)
         self.assertIn("malloc_arena=2", proc.stderr)
 
     def test_runner_big_cores_and_compile_min(self) -> None:
@@ -441,7 +441,7 @@ class LiveJuliaIntegrationTests(unittest.TestCase):
                         self.assertEqual(opt_s, "1")
                         self.assertEqual(heap_s, "1200")
                         self.assertEqual(blas_s, "1")
-                        self.assertEqual(img_s, "1")
+                        self.assertEqual(img_s, "2")
                         self.assertEqual(arena_s, "2")
                         self.assertEqual(mask_s, "6-7")
 

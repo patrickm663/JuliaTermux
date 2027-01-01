@@ -50,7 +50,7 @@ python3 -B scripts/doctor.py --probe-julia
 | `JULIA_NUM_THREADS` | `2` | Matches the 2 fast big cores on typical 6+2 SoCs without saturating RAM |
 | `OPENBLAS_NUM_THREADS` | `1` | Stops OpenBLAS from spawning 8 extra threads alongside Julia workers |
 | `JULIA_NUM_PRECOMPILE_TASKS` | `1` | Prevents parallel precompilation workers from triggering OOM kills |
-| `JULIA_IMAGE_THREADS` | `1` | Limits parallel LLVM code-generation memory spikes |
+| `JULIA_IMAGE_THREADS` | `2` | Shares LLVM `.so` codegen across the 2 big cores inside one precompile task (~17% faster precompiles, ~7 MiB extra RSS) |
 | `MALLOC_ARENA_MAX` | `2` | Caps glibc `ptmalloc2` arena fragmentation and RSS bloat |
 | `--gcthreads` | `2,0` | Matches the 2 Julia threads instead of auto-sizing to 4 mark threads |
 | `--heap-size-hint` | `1500M` | Soft GC target that keeps typical workloads inside physical RAM |
@@ -133,7 +133,7 @@ Reproduce with `python3 -B benchmarks/gc_compare.py`. Earlier exploratory runs l
 If you use [`patrickm663/agent-skills`](https://github.com/patrickm663/agent-skills) (`~/.agents`), this repository serves as the Termux source of truth for its Julia harness patches under `patches/agent-skills/` (all Termux defaults stay neutral on Arch Linux):
 
 - **`01-julia-mcp-termux-resilience.patch`** — shared per-config warm MCP daemon across conversations and subagents (`JULIA_MCP_SHARED_DAEMON=1`, `--daemon-status` / `--daemon-stop`), big-core pinning (`JULIA_MCP_BIG_CORES`), 180 s timeout with `SIGINT` soft recovery, LRU cap of 2 sessions, high-watermark auto-trim (`JULIA_MCP_TRIM_RSS_MIB=900`), 120 s idle `GC.gc(true)` + `malloc_trim(0)`, 900 s idle eviction, `1200M` heap hint, `-O1` warm sessions, `VmRSS` reporting, and `SIGKILL` LMK/OOM diagnostics.
-- **`02-sciml-termux-workbench-alignment.patch`** — exports `OPENBLAS_NUM_THREADS=1`, `JULIA_IMAGE_THREADS=1`, and `MALLOC_ARENA_MAX=2` in `julia-sciml-run.sh`, adds `--big-cores`, `--cpus <mask>`, and `--compile-min`, and aligns `SKILL.md` with versioned `LuxLib` and `PrecompileTools.jl`.
+- **`02-sciml-termux-workbench-alignment.patch`** — exports `OPENBLAS_NUM_THREADS=1`, `JULIA_IMAGE_THREADS=2`, and `MALLOC_ARENA_MAX=2` in `julia-sciml-run.sh`, adds `--big-cores`, `--cpus <mask>`, and `--compile-min`, and aligns `SKILL.md` with versioned `LuxLib` and `PrecompileTools.jl`.
 - **`03-julia-sciml-quiet-pkg-gc-and-compile-min.patch`** — adds `gc` (`Pkg.gc`) to `quiet_pkg.jl`, blocks unredirected `Pkg.gc()` in `guard_bash.py`, and recommends `--compile=min --startup-file=no` for one-shot `Pkg` runs.
 - **`04-julia-sciml-session-context-daemon-status.patch`** — reports warm shared-daemon sessions and RSS in the `SessionStart` hook (`session_context.py`).
 - **`05-julia-sciml-rules-shared-daemon.patch`** — documents the Termux shared per-config MCP daemon defaults, LRU cap, idle trim, and high-watermark auto-trim in `julia-sciml/rules/AGENTS.md`.
