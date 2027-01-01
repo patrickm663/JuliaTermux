@@ -158,6 +158,26 @@ def check_system_and_locks(fix_stale_locks: bool) -> None:
         report("OK", "wake-lock pids", f"live={live}, stale=0")
 
 
+def check_shared_daemon() -> None:
+    daemon_dir = Path.home() / ".cache" / "julia-mcp"
+    socks = sorted(daemon_dir.glob("d-*.sock")) if daemon_dir.is_dir() else []
+    if not socks:
+        report("OK", "shared MCP daemon", "none (starts on demand)")
+        return
+    mcp_script = AGENTS / "julia-sciml" / "scripts" / "julia_mcp_server.py"
+    if not mcp_script.is_file():
+        report("WARN", "shared MCP daemon", f"{len(socks)} socket(s) present, script missing")
+        return
+    res = subprocess.run(
+        [sys.executable, "-B", str(mcp_script), "--daemon-status"],
+        capture_output=True, text=True, timeout=5, check=False,
+    )
+    if res.returncode == 0 and res.stdout.strip():
+        report("OK", "shared MCP daemon", res.stdout.strip())
+    else:
+        report("WARN", "shared MCP daemon", f"{len(socks)} socket(s) present, status check failed")
+
+
 def check_live_julia() -> None:
     procs: list[tuple[str, float, str]] = []
     for entry in sorted(Path("/proc").iterdir()):
@@ -278,6 +298,7 @@ def main() -> int:
     check_luxlib()
     check_depot(measure_size=args.check_depot)
     check_system_and_locks(fix_stale_locks=args.fix_stale_locks)
+    check_shared_daemon()
     check_live_julia()
     if args.probe_julia:
         probe_julia()

@@ -78,6 +78,7 @@ class ConfigAndEvictionTests(unittest.TestCase):
         self.assertEqual(termux["heap_size_hint"], "1200M")
         self.assertEqual(termux["opt_level"], "1")
         self.assertTrue(termux["big_cores"])
+        self.assertTrue(termux["shared_daemon"])
 
         arch = self.mcp.resolve_runtime_config(env={}, is_termux=False)
         self.assertEqual(arch["default_timeout"], 60.0)
@@ -88,6 +89,7 @@ class ConfigAndEvictionTests(unittest.TestCase):
         self.assertIsNone(arch["heap_size_hint"])
         self.assertIsNone(arch["opt_level"])
         self.assertFalse(arch["big_cores"])
+        self.assertFalse(arch["shared_daemon"])
 
         over = self.mcp.resolve_runtime_config(
             env={
@@ -99,6 +101,7 @@ class ConfigAndEvictionTests(unittest.TestCase):
                 "JULIA_MCP_HEAP_SIZE_HINT": "off",
                 "JULIA_MCP_OPT_LEVEL": "",
                 "JULIA_MCP_BIG_CORES": "0",
+                "JULIA_MCP_SHARED_DAEMON": "0",
             },
             is_termux=True,
         )
@@ -110,6 +113,7 @@ class ConfigAndEvictionTests(unittest.TestCase):
         self.assertIsNone(over["heap_size_hint"])
         self.assertIsNone(over["opt_level"])
         self.assertFalse(over["big_cores"])
+        self.assertFalse(over["shared_daemon"])
 
         opt_off = self.mcp.resolve_runtime_config(
             env={"JULIA_MCP_OPT_LEVEL": "off"}, is_termux=True
@@ -299,6 +303,90 @@ class LiveJuliaIntegrationTests(unittest.TestCase):
             check=True,
         )
         self.assertIn("Project deps", proc.stdout)
+
+    def test_shared_daemon_multi_client_and_local_temp(self) -> None:
+        has_wake = bool(shutil.which("termux-wake-lock") and shutil.which("termux-wake-unlock"))
+        if has_wake:
+            subprocess.run(["termux-wake-lock"], check=False, timeout=5)
+        try:
+            async def run() -> None:
+                with tempfile.TemporaryDirectory(prefix="jmcp-d-") as dtmp, \
+                     tempfile.TemporaryDirectory(prefix="jmcp-p-") as ptmp:
+                    daemon_dir = Path(dtmp)
+                    julia_args = ("--threads=1", "--startup-file=no")
+                    env_over = {
+                        "JULIA_MCP_DAEMON_DIR": str(daemon_dir),
+                        "JULIA_MCP_SHARED_DAEMON": "1",
+                        "JULIA_MCP_DAEMON_IDLE_TTL": "60",
+                        "JULIA_MCP_MAX_SESSIONS": "2",
+                    }
+                    c1 = self.mcp.SharedDaemonClient(daemon_dir, julia_args, env_overrides=env_over)
+                    c2 = self.mcp.SharedDaemonClient(daemon_dir, julia_args, env_overrides=env_over)
+                    local_mgr = self.mcp.SessionManager(
+                        julia_args=julia_args, max_sessions=2, idle_ttl=0.0, is_termux=True
+                    )
+                    try:
+                        # Client 1 warms project session and sets a marker.
+                        r1 = await c1.eval({
+                            "env_path": ptmp,
+                            "julia_cmd": str(JULIA_BIN),
+                            "code": "global SHARED_MARKER = 42; println(getpid())",
+                            "timeout": 60.0,
+                        })
+                        pid1 = r1.strip()
+                        self.assertTrue(pid1.isdigit(), r1)
+
+                        # Client 2 reuses the exact same warm Julia process quickly.
+                        t0 = time.monotonic()
+                        r2 = await c2.eval({
+                            "env_path": ptmp,
+                            "julia_cmd": str(JULIA_BIN),
+                            "code": "println(getpid(), \",\", SHARED_MARKER)",
+                            "timeout": 30.0,
+                        })
+                        dt = time.monotonic() - t0
+                        self.assertEqual(r2.strip(), f"{pid1},42")
+                        self.assertLess(dt, 2.0)
+
+                        # list_sessions reports the shared session with RSS.
+                        listing = await self.mcp.call_julia_list_sessions(local_mgr, daemon=c2)
+                        self.assertIn("(shared)", listing)
+                        self.assertIn("rss=", listing)
+                        shared = await c2.list_sessions()
+                        self.assertEqual(len(shared), 1)
+                        self.assertGreater(shared[0]["rss_mib"], 0.0)
+
+                        # Local temp session (env_path=None) stays outside shared daemon.
+                        temp_out = await self.mcp.call_julia_eval(
+                            local_mgr,
+                            {"env_path": None, "julia_cmd": str(JULIA_BIN), "code": "println(getpid())", "timeout": 60.0},
+                        )
+                        temp_pid = temp_out.strip()
+                        self.assertTrue(temp_pid.isdigit(), temp_out)
+                        self.assertNotEqual(temp_pid, pid1)
+                        self.assertEqual(len(await c1.list_sessions()), 1)
+
+                        # Client 2 restarting the shared session forces a new Julia PID.
+                        restart_msg = await c2.restart({"env_path": ptmp})
+                        self.assertIn("Restarted Julia session", restart_msg)
+                        r3 = await c1.eval({
+                            "env_path": ptmp,
+                            "julia_cmd": str(JULIA_BIN),
+                            "code": "println(getpid())",
+                            "timeout": 60.0,
+                        })
+                        pid3 = r3.strip()
+                        self.assertTrue(pid3.isdigit(), r3)
+                        self.assertNotEqual(pid3, pid1)
+                    finally:
+                        await local_mgr.shutdown()
+                        await c1.shutdown()
+                        self.assertFalse(c1.sock_path.exists())
+
+            asyncio.run(run())
+        finally:
+            if has_wake:
+                subprocess.run(["termux-wake-unlock"], check=False, timeout=5)
 
     def test_mcp_live_opt_env_sigint_rss_and_sigkill(self) -> None:
         has_wake = bool(shutil.which("termux-wake-lock") and shutil.which("termux-wake-unlock"))

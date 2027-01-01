@@ -1,8 +1,15 @@
 diff --git a/julia-sciml/scripts/julia_mcp_server.py b/julia-sciml/scripts/julia_mcp_server.py
-index 9934b7b..dfaba3a 100755
+index 9934b7b..ac756b6 100755
 --- a/julia-sciml/scripts/julia_mcp_server.py
 +++ b/julia-sciml/scripts/julia_mcp_server.py
-@@ -16,6 +16,7 @@ import os
+@@ -11,11 +11,14 @@ from __future__ import annotations
+ import asyncio
+ import atexit
+ import contextlib
++import fcntl
++import hashlib
+ import json
+ import os
  import re
  import shlex
  import shutil
@@ -10,7 +17,7 @@ index 9934b7b..dfaba3a 100755
  import subprocess
  import sys
  import tempfile
-@@ -23,9 +24,169 @@ import time
+@@ -23,9 +26,184 @@ import time
  import uuid
  from io import TextIOWrapper
  from pathlib import Path
@@ -165,6 +172,18 @@ index 9934b7b..dfaba3a 100755
 +    else:
 +        big_cores = termux
 +
++    if "JULIA_MCP_SHARED_DAEMON" in src:
++        raw_shared = src["JULIA_MCP_SHARED_DAEMON"].strip().lower()
++        shared_daemon = raw_shared in ("1", "true", "yes", "on")
++    else:
++        shared_daemon = termux
++
++    raw_daemon_dir = src.get("JULIA_MCP_DAEMON_DIR", "").strip()
++    daemon_dir = Path(raw_daemon_dir).expanduser() if raw_daemon_dir else (Path.home() / ".cache" / "julia-mcp")
++
++    raw_daemon_idle = src.get("JULIA_MCP_DAEMON_IDLE_TTL", "").strip()
++    daemon_idle_ttl = float(raw_daemon_idle) if raw_daemon_idle else 60.0
++
 +    return {
 +        "is_termux": termux,
 +        "default_timeout": default_timeout,
@@ -175,6 +194,9 @@ index 9934b7b..dfaba3a 100755
 +        "heap_size_hint": heap_size_hint,
 +        "opt_level": opt_level,
 +        "big_cores": big_cores,
++        "shared_daemon": shared_daemon,
++        "daemon_dir": daemon_dir,
++        "daemon_idle_ttl": daemon_idle_ttl,
 +    }
 +
 +
@@ -182,7 +204,7 @@ index 9934b7b..dfaba3a 100755
  # Longer outputs keep the first 1500 and last 4500 characters; the full text is in the session log.
  MAX_OUTPUT_CHARS = 6000
  DEFAULT_JULIA_ARGS = ("--threads=2", "--startup-file=no")
-@@ -152,6 +313,11 @@ class JuliaSession:
+@@ -152,6 +330,11 @@ class JuliaSession:
          julia_args: tuple[str, ...] = DEFAULT_JULIA_ARGS,
          julia_cmd: str | None = None,
          log_file: TextIOWrapper | None = None,
@@ -194,7 +216,7 @@ index 9934b7b..dfaba3a 100755
      ) -> None:
          self.env_dir = env_dir
          self.sentinel = sentinel
-@@ -159,10 +325,32 @@ class JuliaSession:
+@@ -159,10 +342,32 @@ class JuliaSession:
          self.is_test = is_test
          self.julia_args = julia_args
          self.julia_cmd = julia_cmd
@@ -227,7 +249,7 @@ index 9934b7b..dfaba3a 100755
      @property
      def project_path(self) -> str:
          if self.is_test:
-@@ -194,17 +382,54 @@ class JuliaSession:
+@@ -194,17 +399,54 @@ class JuliaSession:
                  )
              executable = resolved
  
@@ -282,7 +304,7 @@ index 9934b7b..dfaba3a 100755
              stdin=subprocess.PIPE,
              stdout=subprocess.PIPE,
              stderr=subprocess.STDOUT,
-@@ -214,8 +439,12 @@ class JuliaSession:
+@@ -214,8 +456,12 @@ class JuliaSession:
          # Wait for Julia startup readiness
          await self._execute_raw("", timeout=120.0)
  
@@ -297,7 +319,7 @@ index 9934b7b..dfaba3a 100755
  
          if self.init_code:
              marker = "__JULIA_MCP_INIT_ERROR__"
-@@ -238,6 +467,8 @@ class JuliaSession:
+@@ -238,6 +484,8 @@ class JuliaSession:
          async with self.lock:
              if not self.is_alive():
                  raise RuntimeError("Julia session has died unexpectedly")
@@ -306,7 +328,7 @@ index 9934b7b..dfaba3a 100755
              hex_encoded = code.encode("utf-8").hex()
              wrapped = (
                  "try; Revise.revise(); catch; end;"
-@@ -249,13 +480,18 @@ class JuliaSession:
+@@ -249,13 +497,18 @@ class JuliaSession:
                  ts = time.strftime("%H:%M:%S")
                  self._log_file.write(f"[{ts}] julia> {code}\n")
                  self._log_file.flush()
@@ -327,7 +349,7 @@ index 9934b7b..dfaba3a 100755
          assert self.process is not None
          assert self.process.stdin is not None
          assert self.process.stdout is not None
-@@ -274,11 +510,20 @@ class JuliaSession:
+@@ -274,11 +527,20 @@ class JuliaSession:
              while True:
                  raw = await self.process.stdout.readline()
                  if not raw:
@@ -352,7 +374,7 @@ index 9934b7b..dfaba3a 100755
                  line = raw.decode("utf-8", errors="replace").rstrip("\n").rstrip("\r")
                  if line == self.sentinel:
                      break
-@@ -291,6 +536,33 @@ class JuliaSession:
+@@ -291,6 +553,33 @@ class JuliaSession:
              try:
                  return await asyncio.wait_for(read_until_sentinel(), timeout=timeout)
              except asyncio.TimeoutError:
@@ -386,7 +408,7 @@ index 9934b7b..dfaba3a 100755
                  self.process.kill()
                  await self.process.wait()
                  partial = "\n".join(lines)
-@@ -303,6 +575,26 @@ class JuliaSession:
+@@ -303,6 +592,26 @@ class JuliaSession:
                  raise RuntimeError(msg)
          return await read_until_sentinel()
  
@@ -413,7 +435,7 @@ index 9934b7b..dfaba3a 100755
      async def kill(self) -> None:
          if self.process is not None and self.process.returncode is None:
              try:
-@@ -315,8 +607,43 @@ class JuliaSession:
+@@ -315,8 +624,43 @@ class JuliaSession:
  
  
  class SessionManager:
@@ -458,7 +480,7 @@ index 9934b7b..dfaba3a 100755
          self._sessions: dict[str, JuliaSession] = {}
          self._create_locks: dict[str, asyncio.Lock] = {}
          self._global_lock = asyncio.Lock()
-@@ -325,6 +652,78 @@ class SessionManager:
+@@ -325,6 +669,78 @@ class SessionManager:
          self._log_files: dict[str, TextIOWrapper] = {}
          atexit.register(self._close_logs)
  
@@ -537,7 +559,7 @@ index 9934b7b..dfaba3a 100755
      def _get_log_file(self, key: str) -> TextIOWrapper:
          if key not in self._log_files:
              safe_name = key.replace("/", "_").replace("\\", "_").strip("_") or "temp"
-@@ -372,6 +771,9 @@ class SessionManager:
+@@ -372,6 +788,9 @@ class SessionManager:
                  await self._sessions[key].kill()
                  del self._sessions[key]
  
@@ -547,7 +569,7 @@ index 9934b7b..dfaba3a 100755
              sentinel = f"__JULIA_MCP_{uuid.uuid4().hex}__"
              is_temp = env_path is None
              if is_temp:
-@@ -390,6 +792,11 @@ class SessionManager:
+@@ -390,6 +809,11 @@ class SessionManager:
                  julia_args=self.julia_args,
                  julia_cmd=julia_cmd,
                  log_file=self._get_log_file(key),
@@ -559,7 +581,7 @@ index 9934b7b..dfaba3a 100755
              )
              try:
                  await session.start()
-@@ -408,13 +815,18 @@ class SessionManager:
+@@ -408,13 +832,18 @@ class SessionManager:
          return False
  
      def list_sessions(self) -> list[dict[str, Any]]:
@@ -578,7 +600,7 @@ index 9934b7b..dfaba3a 100755
              if session.julia_cmd is not None:
                  info["julia_cmd"] = session.julia_cmd
              if key in self._log_files:
-@@ -450,7 +862,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
+@@ -450,7 +879,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                  },
                  "timeout": {
                      "type": ["number", "null"],
@@ -587,7 +609,7 @@ index 9934b7b..dfaba3a 100755
                  },
                  "julia_cmd": {
                      "type": ["string", "null"],
-@@ -503,7 +915,7 @@ async def call_julia_eval(manager: SessionManager, args: dict[str, Any]) -> str:
+@@ -503,7 +932,7 @@ async def call_julia_eval(manager: SessionManager, args: dict[str, Any]) -> str:
  
      if timeout is None:
          effective_timeout: float | None = (
@@ -596,20 +618,391 @@ index 9934b7b..dfaba3a 100755
          )
      else:
          effective_timeout = float(timeout) if timeout > 0 else None
-@@ -552,9 +964,11 @@ async def call_julia_list_sessions(manager: SessionManager) -> str:
+@@ -544,23 +973,353 @@ async def call_julia_restart(manager: SessionManager, args: dict[str, Any]) -> s
+     return f"No active session for env_path={label} — nothing to restart."
+ 
+ 
+-async def call_julia_list_sessions(manager: SessionManager) -> str:
+-    sessions = manager.list_sessions()
+-    if not sessions:
+-        return "No active Julia sessions."
+-    lines = []
++def _code_hash() -> str:
++    try:
++        return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
++    except OSError:
++        return "unknown"
++
++
++def _daemon_paths(
++    daemon_dir: Path, julia_args: tuple[str, ...]
++) -> tuple[Path, Path, Path, Path]:
++    key = hashlib.sha256("\0".join(julia_args).encode("utf-8")).hexdigest()[:8]
++    return (
++        daemon_dir / f"d-{key}.sock",
++        daemon_dir / f"d-{key}.start.lock",
++        daemon_dir / f"d-{key}.run.lock",
++        daemon_dir / f"d-{key}.log",
++    )
++
++
++def _format_sessions(sessions: list[dict[str, Any]], *, shared: bool = False) -> list[str]:
++    lines: list[str] = []
      for s in sessions:
          status = "alive" if s["alive"] else "dead"
-         label = f"{s['env_path']} (temp)" if s["temp"] else s["env_path"]
+-        label = f"{s['env_path']} (temp)" if s["temp"] else s["env_path"]
++        tags = []
++        if s.get("temp"):
++            tags.append("temp")
++        if shared:
++            tags.append("shared")
++        suffix = f" ({', '.join(tags)})" if tags else ""
 +        rss = f" rss={s['rss_mib']:.1f}MiB" if s.get("rss_mib") is not None else ""
 +        idle = f" idle={s['idle_s']:.0f}s" if s.get("idle_s") is not None else ""
          julia = f" julia_cmd={s['julia_cmd']}" if "julia_cmd" in s else ""
          log = f" log={s['log_file']}" if "log_file" in s else ""
 -        lines.append(f"  {label}: {status}{julia}{log}")
-+        lines.append(f"  {label}: {status}{rss}{idle}{julia}{log}")
++        lines.append(f"  {s['env_path']}{suffix}: {status}{rss}{idle}{julia}{log}")
++    return lines
++
++
++async def call_julia_list_sessions(
++    manager: SessionManager, daemon: SharedDaemonClient | None = None
++) -> str:
++    lines = _format_sessions(manager.list_sessions(), shared=False)
++    if daemon is not None:
++        info = await daemon.ping()
++        if info is not None:
++            remote = await daemon.list_sessions()
++            lines.extend(_format_sessions(remote, shared=True))
++    if not lines:
++        return "No active Julia sessions."
      return "Active Julia sessions:\n" + "\n".join(lines)
  
  
-@@ -733,13 +1147,28 @@ class StdioMCPServer:
++class SharedDaemonClient:
++    """Client talking to a per-config background daemon sharing warm Julia sessions."""
++
++    def __init__(
++        self,
++        daemon_dir: Path,
++        julia_args: tuple[str, ...],
++        *,
++        env_overrides: Mapping[str, str] | None = None,
++    ) -> None:
++        self.daemon_dir = daemon_dir
++        self.julia_args = julia_args
++        self.env_overrides = dict(env_overrides) if env_overrides else {}
++        self.code_hash = _code_hash()
++        (
++            self.sock_path,
++            self.start_lock_path,
++            self.run_lock_path,
++            self.log_path,
++        ) = _daemon_paths(daemon_dir, julia_args)
++
++    async def _request(self, payload: dict[str, Any], *, timeout: float | None = 5.0) -> dict[str, Any]:
++        reader, writer = await asyncio.wait_for(
++            asyncio.open_unix_connection(str(self.sock_path), limit=8 * 1024 * 1024),
++            timeout=5.0,
++        )
++        try:
++            encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
++            writer.write(encoded)
++            await writer.drain()
++            raw = await (
++                asyncio.wait_for(reader.readline(), timeout=timeout)
++                if timeout is not None
++                else reader.readline()
++            )
++            if not raw:
++                raise RuntimeError("Shared Julia daemon closed connection unexpectedly.")
++            resp = json.loads(raw.decode("utf-8", errors="replace"))
++            if not isinstance(resp, dict):
++                raise RuntimeError("Malformed response from shared Julia daemon.")
++            return resp
++        finally:
++            writer.close()
++            with contextlib.suppress(Exception):
++                await writer.wait_closed()
++
++    async def ping(self) -> dict[str, Any] | None:
++        try:
++            resp = await self._request({"action": "ping"}, timeout=2.0)
++            return resp if resp.get("ok") else None
++        except (FileNotFoundError, ConnectionRefusedError, OSError, asyncio.TimeoutError, RuntimeError):
++            return None
++
++    async def shutdown(self) -> bool:
++        try:
++            resp = await self._request({"action": "shutdown"}, timeout=5.0)
++            ok = bool(resp.get("ok"))
++        except (FileNotFoundError, ConnectionRefusedError, OSError, asyncio.TimeoutError, RuntimeError):
++            return False
++        deadline = time.monotonic() + 5.0
++        while time.monotonic() < deadline:
++            if await self.ping() is None:
++                return ok
++            await asyncio.sleep(0.1)
++        return ok
++
++    async def ensure_started(self) -> dict[str, Any]:
++        info = await self.ping()
++        if info is not None:
++            if (
++                info.get("code_hash") == self.code_hash
++                or info.get("sessions", 0) > 0
++                or info.get("active_requests", 0) > 0
++            ):
++                return info
++            await self.shutdown()
++
++        self.daemon_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
++        with self.start_lock_path.open("a", encoding="utf-8") as lock_fh:
++            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
++            info = await self.ping()
++            if info is not None:
++                return info
++
++            child_env = os.environ.copy()
++            child_env.update(self.env_overrides)
++            with self.log_path.open("ab") as log_fh:
++                proc = subprocess.Popen(
++                    [
++                        sys.executable,
++                        "-B",
++                        str(Path(__file__).resolve()),
++                        "--daemon",
++                        "--daemon-dir",
++                        str(self.daemon_dir),
++                        "--",
++                        *self.julia_args,
++                    ],
++                    env=child_env,
++                    start_new_session=True,
++                    stdin=subprocess.DEVNULL,
++                    stdout=log_fh,
++                    stderr=log_fh,
++                )
++
++            deadline = time.monotonic() + 10.0
++            while time.monotonic() < deadline:
++                if proc.poll() is not None:
++                    raise RuntimeError(
++                        f"Shared Julia daemon exited early (rc={proc.returncode}). Check {self.log_path}"
++                    )
++                info = await self.ping()
++                if info is not None:
++                    return info
++                await asyncio.sleep(0.1)
++            raise RuntimeError(
++                f"Timed out waiting for shared Julia daemon. Check {self.log_path}"
++            )
++
++    async def eval(self, args: dict[str, Any]) -> str:
++        await self.ensure_started()
++        resp = await self._request({"action": "eval", "args": args}, timeout=None)
++        if not resp.get("ok"):
++            raise RuntimeError(resp.get("error", "Shared daemon eval failed."))
++        return str(resp.get("result", ""))
++
++    async def restart(self, args: dict[str, Any]) -> str:
++        info = await self.ping()
++        if info is None:
++            label = args.get("env_path") if args.get("env_path") is not None else "temp"
++            return f"No active session for env_path={label} — nothing to restart."
++        resp = await self._request({"action": "restart", "args": args}, timeout=30.0)
++        if not resp.get("ok"):
++            raise RuntimeError(resp.get("error", "Shared daemon restart failed."))
++        return str(resp.get("result", ""))
++
++    async def list_sessions(self) -> list[dict[str, Any]]:
++        resp = await self._request({"action": "list"}, timeout=5.0)
++        if not resp.get("ok"):
++            return []
++        sessions = resp.get("sessions", [])
++        return sessions if isinstance(sessions, list) else []
++
++
++class SharedDaemonServer:
++    """Background Unix-socket server hosting shared Revise-backed Julia sessions."""
++
++    def __init__(self, daemon_dir: Path, julia_args: tuple[str, ...]) -> None:
++        self.daemon_dir = daemon_dir
++        self.julia_args = julia_args
++        self.code_hash = _code_hash()
++        (
++            self.sock_path,
++            self.start_lock_path,
++            self.run_lock_path,
++            self.log_path,
++        ) = _daemon_paths(daemon_dir, julia_args)
++        self.manager = SessionManager(julia_args=julia_args)
++        cfg = resolve_runtime_config()
++        self.idle_ttl: float = cfg["daemon_idle_ttl"]
++        self.active_requests = 0
++        self.last_activity = time.monotonic()
++        self._stop_event = asyncio.Event()
++
++    async def _send_json(self, writer: asyncio.StreamWriter, payload: dict[str, Any]) -> None:
++        writer.write((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
++        await writer.drain()
++
++    async def _handle_client(
++        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
++    ) -> None:
++        try:
++            raw = await reader.readline()
++            if not raw:
++                return
++            req = json.loads(raw.decode("utf-8", errors="replace"))
++            action = req.get("action")
++            args = req.get("args") or {}
++            if action == "ping":
++                await self._send_json(
++                    writer,
++                    {
++                        "ok": True,
++                        "pid": os.getpid(),
++                        "code_hash": self.code_hash,
++                        "sessions": len(self.manager._sessions),
++                        "active_requests": self.active_requests,
++                    },
++                )
++                return
++            if action == "list":
++                await self._send_json(
++                    writer,
++                    {
++                        "ok": True,
++                        "pid": os.getpid(),
++                        "sessions": self.manager.list_sessions(),
++                    },
++                )
++                return
++            if action == "shutdown":
++                await self._send_json(writer, {"ok": True, "result": "stopping"})
++                self._stop_event.set()
++                return
++
++            self.active_requests += 1
++            self.last_activity = time.monotonic()
++            try:
++                if action == "eval":
++                    result = await call_julia_eval(self.manager, args)
++                    await self._send_json(writer, {"ok": True, "result": result})
++                elif action == "restart":
++                    result = await call_julia_restart(self.manager, args)
++                    await self._send_json(writer, {"ok": True, "result": result})
++                else:
++                    await self._send_json(
++                        writer, {"ok": False, "error": f"Unknown action: {action}"}
++                    )
++            finally:
++                self.active_requests -= 1
++                self.last_activity = time.monotonic()
++        except Exception as exc:
++            with contextlib.suppress(Exception):
++                await self._send_json(writer, {"ok": False, "error": str(exc)})
++        finally:
++            writer.close()
++            with contextlib.suppress(Exception):
++                await writer.wait_closed()
++
++    async def _sweeper(self) -> None:
++        positive = [
++            t
++            for t in (self.manager.idle_ttl, self.manager.idle_trim_ttl, self.idle_ttl)
++            if t > 0
++        ]
++        interval = max(1.0, min(30.0, (min(positive) / 2.0) if positive else 30.0))
++        while not self._stop_event.is_set():
++            await asyncio.sleep(interval)
++            await self.manager.reap_idle()
++            if (
++                self.idle_ttl > 0
++                and self.active_requests == 0
++                and not self.manager._sessions
++                and (time.monotonic() - self.last_activity) >= self.idle_ttl
++            ):
++                print(
++                    f"Julia MCP daemon: idle with no sessions for {self.idle_ttl:.0f}s, exiting",
++                    file=sys.stderr,
++                    flush=True,
++                )
++                self._stop_event.set()
++
++    async def run(self) -> None:
++        self.daemon_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
++        run_lock = self.run_lock_path.open("a", encoding="utf-8")
++        try:
++            fcntl.flock(run_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
++        except BlockingIOError:
++            run_lock.close()
++            return
++
++        self.sock_path.unlink(missing_ok=True)
++        server = await asyncio.start_unix_server(
++            self._handle_client, path=str(self.sock_path), limit=8 * 1024 * 1024
++        )
++        os.chmod(self.sock_path, 0o600)
++        print(
++            f"Julia MCP daemon started pid={os.getpid()} sock={self.sock_path} "
++            f"log_dir={self.manager._log_dir}",
++            file=sys.stderr,
++            flush=True,
++        )
++        sweeper = asyncio.create_task(self._sweeper())
++        try:
++            await self._stop_event.wait()
++        finally:
++            sweeper.cancel()
++            with contextlib.suppress(asyncio.CancelledError):
++                await sweeper
++            server.close()
++            with contextlib.suppress(Exception):
++                await server.wait_closed()
++            self.sock_path.unlink(missing_ok=True)
++            await self.manager.shutdown()
++            run_lock.close()
++
++
+ class StdioMCPServer:
+-    def __init__(self, manager: SessionManager) -> None:
++    def __init__(
++        self,
++        manager: SessionManager,
++        *,
++        daemon: SharedDaemonClient | None = None,
++    ) -> None:
+         self.manager = manager
++        self.daemon = daemon
+         self._write_lock = asyncio.Lock()
+         self._reported_token_support = False
+ 
+@@ -659,12 +1418,18 @@ class StdioMCPServer:
+                     if tool_name == "julia_eval":
+                         with _termux_wake_lock():
+                             async with self._keep_alive("julia_eval", progress_token):
+-                                text = await call_julia_eval(self.manager, arguments)
++                                if self.daemon is not None and arguments.get("env_path") is not None:
++                                    text = await self.daemon.eval(arguments)
++                                else:
++                                    text = await call_julia_eval(self.manager, arguments)
+                     elif tool_name == "julia_restart":
+                         async with self._keep_alive("julia_restart", progress_token):
+-                            text = await call_julia_restart(self.manager, arguments)
++                            if self.daemon is not None and arguments.get("env_path") is not None:
++                                text = await self.daemon.restart(arguments)
++                            else:
++                                text = await call_julia_restart(self.manager, arguments)
+                     elif tool_name == "julia_list_sessions":
+-                        text = await call_julia_list_sessions(self.manager)
++                        text = await call_julia_list_sessions(self.manager, daemon=self.daemon)
+                     else:
+                         await self.send(
+                             {
+@@ -733,27 +1498,92 @@ class StdioMCPServer:
                  await self.handle_message(msg)
  
  
@@ -622,9 +1015,18 @@ index 9934b7b..dfaba3a 100755
 +
 +
  async def _run(julia_args: tuple[str, ...]) -> None:
++    cfg = resolve_runtime_config()
      manager = SessionManager(julia_args=julia_args)
-     server = StdioMCPServer(manager)
-     print(f"Julia MCP log directory: {manager._log_dir}", file=sys.stderr, flush=True)
+-    server = StdioMCPServer(manager)
+-    print(f"Julia MCP log directory: {manager._log_dir}", file=sys.stderr, flush=True)
++    daemon: SharedDaemonClient | None = (
++        SharedDaemonClient(cfg["daemon_dir"], julia_args)
++        if cfg["shared_daemon"]
++        else None
++    )
++    server = StdioMCPServer(manager, daemon=daemon)
++    mode = f"shared daemon ({daemon.sock_path})" if daemon is not None else "local"
++    print(f"Julia MCP mode: {mode} | log directory: {manager._log_dir}", file=sys.stderr, flush=True)
 +    sweeper: asyncio.Task[None] | None = None
 +    if manager.idle_ttl > 0 or manager.idle_trim_ttl > 0:
 +        sweeper = asyncio.create_task(_idle_sweeper(manager))
@@ -638,3 +1040,61 @@ index 9934b7b..dfaba3a 100755
          await manager.shutdown()
  
  
++def _parse_daemon_cli(argv: list[str]) -> tuple[str | None, Path, tuple[str, ...]]:
++    cfg = resolve_runtime_config()
++    mode: str | None = None
++    daemon_dir: Path = cfg["daemon_dir"]
++    rest: list[str] = []
++    i = 0
++    while i < len(argv):
++        arg = argv[i]
++        if arg == "--":
++            rest.extend(argv[i + 1 :])
++            break
++        if arg in ("--daemon", "--daemon-status", "--daemon-stop"):
++            mode = arg[2:]
++        elif arg == "--daemon-dir" and i + 1 < len(argv):
++            daemon_dir = Path(argv[i + 1]).expanduser()
++            i += 1
++        else:
++            rest.append(arg)
++        i += 1
++    julia_args = tuple(rest) if rest else DEFAULT_JULIA_ARGS
++    return mode, daemon_dir, julia_args
++
++
+ def main() -> None:
+     if any(arg in ("-h", "--help") for arg in sys.argv[1:]):
+         print(
+             "Usage: julia_mcp_server.py [julia_args...]\n"
++            "       julia_mcp_server.py --daemon|--daemon-status|--daemon-stop [--daemon-dir DIR] [-- julia_args...]\n"
+             "Zero-dependency stdio MCP server for persistent Revise-backed Julia sessions.\n"
+             "Extra arguments are forwarded to the julia binary (default: --threads=2 --startup-file=no)."
+         )
+         return
+ 
+-    julia_args = tuple(sys.argv[1:]) if len(sys.argv) > 1 else DEFAULT_JULIA_ARGS
++    mode, daemon_dir, julia_args = _parse_daemon_cli(sys.argv[1:])
+     try:
++        if mode == "daemon":
++            asyncio.run(SharedDaemonServer(daemon_dir, julia_args).run())
++            return
++        if mode == "daemon-status":
++            client = SharedDaemonClient(daemon_dir, julia_args)
++            info = asyncio.run(client.ping())
++            if info is None:
++                print(f"stopped ({client.sock_path})")
++            else:
++                print(
++                    f"running pid={info.get('pid')} sessions={info.get('sessions')} "
++                    f"active={info.get('active_requests')} sock={client.sock_path}"
++                )
++            return
++        if mode == "daemon-stop":
++            client = SharedDaemonClient(daemon_dir, julia_args)
++            stopped = asyncio.run(client.shutdown())
++            print("stopped" if stopped else "not running")
++            return
+         asyncio.run(_run(julia_args))
+     except KeyboardInterrupt:
+         pass
