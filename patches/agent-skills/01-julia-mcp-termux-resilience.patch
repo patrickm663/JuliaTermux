@@ -1,5 +1,5 @@
 diff --git a/julia-sciml/scripts/julia_mcp_server.py b/julia-sciml/scripts/julia_mcp_server.py
-index 9934b7b..eaa1196 100755
+index 9934b7b..ff41023 100755
 --- a/julia-sciml/scripts/julia_mcp_server.py
 +++ b/julia-sciml/scripts/julia_mcp_server.py
 @@ -16,6 +16,7 @@ import os
@@ -10,7 +10,7 @@ index 9934b7b..eaa1196 100755
  import subprocess
  import sys
  import tempfile
-@@ -23,9 +24,67 @@ import time
+@@ -23,9 +24,80 @@ import time
  import uuid
  from io import TextIOWrapper
  from pathlib import Path
@@ -48,8 +48,19 @@ index 9934b7b..eaa1196 100755
 +    raw_idle = src.get("JULIA_MCP_IDLE_TTL", "").strip()
 +    idle_ttl = float(raw_idle) if raw_idle else (900.0 if termux else 0.0)
 +
++    raw_trim = src.get("JULIA_MCP_IDLE_TRIM_TTL", "").strip()
++    idle_trim_ttl = float(raw_trim) if raw_trim else (120.0 if termux else 0.0)
++
 +    raw_grace = src.get("JULIA_MCP_SIGINT_GRACE", "").strip()
 +    sigint_grace = float(raw_grace) if raw_grace else 3.0
++
++    if "JULIA_MCP_HEAP_SIZE_HINT" in src:
++        raw_heap = src["JULIA_MCP_HEAP_SIZE_HINT"].strip()
++        heap_size_hint: str | None = (
++            None if raw_heap.lower() in ("", "off", "none", "default") else raw_heap
++        )
++    else:
++        heap_size_hint = "1200M" if termux else None
 +
 +    if "JULIA_MCP_OPT_LEVEL" in src:
 +        raw_opt = src["JULIA_MCP_OPT_LEVEL"].strip()
@@ -71,7 +82,9 @@ index 9934b7b..eaa1196 100755
 +        "default_timeout": default_timeout,
 +        "max_sessions": max_sessions,
 +        "idle_ttl": idle_ttl,
++        "idle_trim_ttl": idle_trim_ttl,
 +        "sigint_grace": sigint_grace,
++        "heap_size_hint": heap_size_hint,
 +        "opt_level": opt_level,
 +    }
 +
@@ -80,26 +93,29 @@ index 9934b7b..eaa1196 100755
  # Longer outputs keep the first 1500 and last 4500 characters; the full text is in the session log.
  MAX_OUTPUT_CHARS = 6000
  DEFAULT_JULIA_ARGS = ("--threads=2", "--startup-file=no")
-@@ -152,6 +211,9 @@ class JuliaSession:
+@@ -152,6 +224,10 @@ class JuliaSession:
          julia_args: tuple[str, ...] = DEFAULT_JULIA_ARGS,
          julia_cmd: str | None = None,
          log_file: TextIOWrapper | None = None,
 +        opt_level: str | None = None,
++        heap_size_hint: str | None = None,
 +        sigint_grace: float = 3.0,
 +        is_termux: bool | None = None,
      ) -> None:
          self.env_dir = env_dir
          self.sentinel = sentinel
-@@ -159,10 +221,29 @@ class JuliaSession:
+@@ -159,10 +235,31 @@ class JuliaSession:
          self.is_test = is_test
          self.julia_args = julia_args
          self.julia_cmd = julia_cmd
 +        self.opt_level = opt_level
++        self.heap_size_hint = heap_size_hint
 +        self.sigint_grace = sigint_grace
 +        self.is_termux = _is_termux() if is_termux is None else is_termux
          self.process: asyncio.subprocess.Process | None = None
          self.lock = asyncio.Lock()
 +        self.last_used = time.monotonic()
++        self._trimmed_since_use = False
          self._log_file = log_file
  
 +    def is_busy(self) -> bool:
@@ -120,7 +136,7 @@ index 9934b7b..eaa1196 100755
      @property
      def project_path(self) -> str:
          if self.is_test:
-@@ -194,17 +275,34 @@ class JuliaSession:
+@@ -194,17 +291,46 @@ class JuliaSession:
                  )
              executable = resolved
  
@@ -134,12 +150,23 @@ index 9934b7b..eaa1196 100755
 +            else []
 +        )
 +
++        has_heap_flag = any(
++            a.startswith("--heap-size-hint")
++            for a in (*self.julia_args, *extra_flags)
++        )
++        heap_args = (
++            [f"--heap-size-hint={self.heap_size_hint}"]
++            if self.heap_size_hint is not None and not has_heap_flag
++            else []
++        )
++
          cmd = [
              executable,
              *channel_args,
              *self.julia_args,
              *extra_flags,
 +            *opt_args,
++            *heap_args,
              f"--project={self.project_path}",
          ]
  
@@ -147,6 +174,7 @@ index 9934b7b..eaa1196 100755
 +        if self.is_termux:
 +            child_env.setdefault("OPENBLAS_NUM_THREADS", "1")
 +            child_env.setdefault("JULIA_IMAGE_THREADS", "1")
++            child_env.setdefault("MALLOC_ARENA_MAX", "2")
 +
          self.process = await asyncio.create_subprocess_exec(
              *cmd,
@@ -155,7 +183,7 @@ index 9934b7b..eaa1196 100755
              stdin=subprocess.PIPE,
              stdout=subprocess.PIPE,
              stderr=subprocess.STDOUT,
-@@ -214,8 +312,12 @@ class JuliaSession:
+@@ -214,8 +340,12 @@ class JuliaSession:
          # Wait for Julia startup readiness
          await self._execute_raw("", timeout=120.0)
  
@@ -170,15 +198,16 @@ index 9934b7b..eaa1196 100755
  
          if self.init_code:
              marker = "__JULIA_MCP_INIT_ERROR__"
-@@ -238,6 +340,7 @@ class JuliaSession:
+@@ -238,6 +368,8 @@ class JuliaSession:
          async with self.lock:
              if not self.is_alive():
                  raise RuntimeError("Julia session has died unexpectedly")
 +            self.last_used = time.monotonic()
++            self._trimmed_since_use = False
              hex_encoded = code.encode("utf-8").hex()
              wrapped = (
                  "try; Revise.revise(); catch; end;"
-@@ -249,13 +352,18 @@ class JuliaSession:
+@@ -249,13 +381,18 @@ class JuliaSession:
                  ts = time.strftime("%H:%M:%S")
                  self._log_file.write(f"[{ts}] julia> {code}\n")
                  self._log_file.flush()
@@ -199,7 +228,7 @@ index 9934b7b..eaa1196 100755
          assert self.process is not None
          assert self.process.stdin is not None
          assert self.process.stdout is not None
-@@ -274,11 +382,20 @@ class JuliaSession:
+@@ -274,11 +411,20 @@ class JuliaSession:
              while True:
                  raw = await self.process.stdout.readline()
                  if not raw:
@@ -224,7 +253,7 @@ index 9934b7b..eaa1196 100755
                  line = raw.decode("utf-8", errors="replace").rstrip("\n").rstrip("\r")
                  if line == self.sentinel:
                      break
-@@ -291,6 +408,33 @@ class JuliaSession:
+@@ -291,6 +437,33 @@ class JuliaSession:
              try:
                  return await asyncio.wait_for(read_until_sentinel(), timeout=timeout)
              except asyncio.TimeoutError:
@@ -258,7 +287,34 @@ index 9934b7b..eaa1196 100755
                  self.process.kill()
                  await self.process.wait()
                  partial = "\n".join(lines)
-@@ -315,8 +459,33 @@ class JuliaSession:
+@@ -303,6 +476,26 @@ class JuliaSession:
+                 raise RuntimeError(msg)
+         return await read_until_sentinel()
+ 
++    async def trim_memory(self) -> tuple[float | None, float | None]:
++        """Run GC.gc(true) and glibc malloc_trim(0) without resetting idle_ttl."""
++        if not self.is_alive() or self.is_busy():
++            return (None, None)
++        async with self.lock:
++            if not self.is_alive():
++                return (None, None)
++            rss_before = self.rss_mib()
++            code = (
++                "GC.gc(true); "
++                "try; ccall(:malloc_trim, Cint, (Csize_t,), 0); catch; end; "
++                "nothing"
++            )
++            try:
++                await self._execute_raw(code, timeout=30.0, soft_interrupt=True)
++            except RuntimeError:
++                return (rss_before, self.rss_mib())
++            self._trimmed_since_use = True
++            return (rss_before, self.rss_mib())
++
+     async def kill(self) -> None:
+         if self.process is not None and self.process.returncode is None:
+             try:
+@@ -315,8 +508,41 @@ class JuliaSession:
  
  
  class SessionManager:
@@ -269,8 +325,10 @@ index 9934b7b..eaa1196 100755
 +        *,
 +        max_sessions: int | None = None,
 +        idle_ttl: float | None = None,
++        idle_trim_ttl: float | None = None,
 +        default_timeout: Any = _UNSET,
 +        sigint_grace: float | None = None,
++        heap_size_hint: Any = _UNSET,
 +        opt_level: Any = _UNSET,
 +        is_termux: bool | None = None,
 +    ) -> None:
@@ -281,11 +339,17 @@ index 9934b7b..eaa1196 100755
 +            cfg["max_sessions"] if max_sessions is None else max_sessions
 +        )
 +        self.idle_ttl: float = cfg["idle_ttl"] if idle_ttl is None else idle_ttl
++        self.idle_trim_ttl: float = (
++            cfg["idle_trim_ttl"] if idle_trim_ttl is None else idle_trim_ttl
++        )
 +        self.default_timeout: float | None = (
 +            cfg["default_timeout"] if default_timeout is _UNSET else default_timeout
 +        )
 +        self.sigint_grace: float = (
 +            cfg["sigint_grace"] if sigint_grace is None else sigint_grace
++        )
++        self.heap_size_hint: str | None = (
++            cfg["heap_size_hint"] if heap_size_hint is _UNSET else heap_size_hint
 +        )
 +        self.opt_level: str | None = (
 +            cfg["opt_level"] if opt_level is _UNSET else opt_level
@@ -293,7 +357,7 @@ index 9934b7b..eaa1196 100755
          self._sessions: dict[str, JuliaSession] = {}
          self._create_locks: dict[str, asyncio.Lock] = {}
          self._global_lock = asyncio.Lock()
-@@ -325,6 +494,63 @@ class SessionManager:
+@@ -325,6 +551,78 @@ class SessionManager:
          self._log_files: dict[str, TextIOWrapper] = {}
          atexit.register(self._close_logs)
  
@@ -321,6 +385,21 @@ index 9934b7b..eaa1196 100755
 +                await session.kill()
 +                self._sessions.pop(key, None)
 +                evicted.append(key)
++                continue
++            if (
++                self.idle_trim_ttl > 0
++                and not session.is_busy()
++                and not session._trimmed_since_use
++                and (now - session.last_used) >= self.idle_trim_ttl
++            ):
++                rss_before, rss_after = await session.trim_memory()
++                if rss_before is not None and rss_after is not None:
++                    print(
++                        f"Julia MCP: trimmed idle session {session.env_dir} "
++                        f"(RSS {rss_before:.1f} -> {rss_after:.1f} MiB)",
++                        file=sys.stderr,
++                        flush=True,
++                    )
 +        return evicted
 +
 +    async def _evict_lru_if_needed(self, incoming_key: str) -> list[str]:
@@ -357,7 +436,7 @@ index 9934b7b..eaa1196 100755
      def _get_log_file(self, key: str) -> TextIOWrapper:
          if key not in self._log_files:
              safe_name = key.replace("/", "_").replace("\\", "_").strip("_") or "temp"
-@@ -372,6 +598,9 @@ class SessionManager:
+@@ -372,6 +670,9 @@ class SessionManager:
                  await self._sessions[key].kill()
                  del self._sessions[key]
  
@@ -367,17 +446,18 @@ index 9934b7b..eaa1196 100755
              sentinel = f"__JULIA_MCP_{uuid.uuid4().hex}__"
              is_temp = env_path is None
              if is_temp:
-@@ -390,6 +619,9 @@ class SessionManager:
+@@ -390,6 +691,10 @@ class SessionManager:
                  julia_args=self.julia_args,
                  julia_cmd=julia_cmd,
                  log_file=self._get_log_file(key),
 +                opt_level=self.opt_level,
++                heap_size_hint=self.heap_size_hint,
 +                sigint_grace=self.sigint_grace,
 +                is_termux=self.is_termux,
              )
              try:
                  await session.start()
-@@ -408,13 +640,18 @@ class SessionManager:
+@@ -408,13 +713,18 @@ class SessionManager:
          return False
  
      def list_sessions(self) -> list[dict[str, Any]]:
@@ -396,7 +476,7 @@ index 9934b7b..eaa1196 100755
              if session.julia_cmd is not None:
                  info["julia_cmd"] = session.julia_cmd
              if key in self._log_files:
-@@ -450,7 +687,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
+@@ -450,7 +760,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                  },
                  "timeout": {
                      "type": ["number", "null"],
@@ -405,7 +485,7 @@ index 9934b7b..eaa1196 100755
                  },
                  "julia_cmd": {
                      "type": ["string", "null"],
-@@ -503,7 +740,7 @@ async def call_julia_eval(manager: SessionManager, args: dict[str, Any]) -> str:
+@@ -503,7 +813,7 @@ async def call_julia_eval(manager: SessionManager, args: dict[str, Any]) -> str:
  
      if timeout is None:
          effective_timeout: float | None = (
@@ -414,7 +494,7 @@ index 9934b7b..eaa1196 100755
          )
      else:
          effective_timeout = float(timeout) if timeout > 0 else None
-@@ -552,9 +789,11 @@ async def call_julia_list_sessions(manager: SessionManager) -> str:
+@@ -552,9 +862,11 @@ async def call_julia_list_sessions(manager: SessionManager) -> str:
      for s in sessions:
          status = "alive" if s["alive"] else "dead"
          label = f"{s['env_path']} (temp)" if s["temp"] else s["env_path"]
@@ -427,12 +507,13 @@ index 9934b7b..eaa1196 100755
      return "Active Julia sessions:\n" + "\n".join(lines)
  
  
-@@ -733,13 +972,27 @@ class StdioMCPServer:
+@@ -733,13 +1045,28 @@ class StdioMCPServer:
                  await self.handle_message(msg)
  
  
 +async def _idle_sweeper(manager: SessionManager) -> None:
-+    interval = max(1.0, min(60.0, manager.idle_ttl / 2.0))
++    positive = [t for t in (manager.idle_ttl, manager.idle_trim_ttl) if t > 0]
++    interval = max(1.0, min(60.0, min(positive) / 2.0))
 +    while True:
 +        await asyncio.sleep(interval)
 +        await manager.reap_idle()
@@ -443,7 +524,7 @@ index 9934b7b..eaa1196 100755
      server = StdioMCPServer(manager)
      print(f"Julia MCP log directory: {manager._log_dir}", file=sys.stderr, flush=True)
 +    sweeper: asyncio.Task[None] | None = None
-+    if manager.idle_ttl > 0:
++    if manager.idle_ttl > 0 or manager.idle_trim_ttl > 0:
 +        sweeper = asyncio.create_task(_idle_sweeper(manager))
      try:
          await server.serve()

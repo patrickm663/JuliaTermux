@@ -35,6 +35,8 @@ class DummySession:
         self.last_used = last_used
         self._busy = busy
         self._alive = alive
+        self._trimmed_since_use = False
+        self.trim_calls = 0
         self.killed = False
         self.is_temp = False
         self.julia_cmd = None
@@ -47,6 +49,11 @@ class DummySession:
 
     def rss_mib(self) -> float | None:
         return 123.4
+
+    async def trim_memory(self) -> tuple[float | None, float | None]:
+        self.trim_calls += 1
+        self._trimmed_since_use = True
+        return (200.0, 150.0)
 
     async def kill(self) -> None:
         self.killed = True
@@ -63,14 +70,18 @@ class ConfigAndEvictionTests(unittest.TestCase):
         self.assertEqual(termux["default_timeout"], 180.0)
         self.assertEqual(termux["max_sessions"], 2)
         self.assertEqual(termux["idle_ttl"], 900.0)
+        self.assertEqual(termux["idle_trim_ttl"], 120.0)
         self.assertEqual(termux["sigint_grace"], 3.0)
+        self.assertEqual(termux["heap_size_hint"], "1200M")
         self.assertEqual(termux["opt_level"], "1")
 
         arch = self.mcp.resolve_runtime_config(env={}, is_termux=False)
         self.assertEqual(arch["default_timeout"], 60.0)
         self.assertEqual(arch["max_sessions"], 0)
         self.assertEqual(arch["idle_ttl"], 0.0)
+        self.assertEqual(arch["idle_trim_ttl"], 0.0)
         self.assertEqual(arch["sigint_grace"], 3.0)
+        self.assertIsNone(arch["heap_size_hint"])
         self.assertIsNone(arch["opt_level"])
 
         over = self.mcp.resolve_runtime_config(
@@ -78,7 +89,9 @@ class ConfigAndEvictionTests(unittest.TestCase):
                 "JULIA_MCP_DEFAULT_TIMEOUT": "0",
                 "JULIA_MCP_MAX_SESSIONS": "0",
                 "JULIA_MCP_IDLE_TTL": "120",
+                "JULIA_MCP_IDLE_TRIM_TTL": "0",
                 "JULIA_MCP_SIGINT_GRACE": "5",
+                "JULIA_MCP_HEAP_SIZE_HINT": "off",
                 "JULIA_MCP_OPT_LEVEL": "",
             },
             is_termux=True,
@@ -86,7 +99,9 @@ class ConfigAndEvictionTests(unittest.TestCase):
         self.assertIsNone(over["default_timeout"])
         self.assertEqual(over["max_sessions"], 0)
         self.assertEqual(over["idle_ttl"], 120.0)
+        self.assertEqual(over["idle_trim_ttl"], 0.0)
         self.assertEqual(over["sigint_grace"], 5.0)
+        self.assertIsNone(over["heap_size_hint"])
         self.assertIsNone(over["opt_level"])
 
         opt_off = self.mcp.resolve_runtime_config(
@@ -143,6 +158,34 @@ class ConfigAndEvictionTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_idle_trim_runs_once_without_resetting_ttl(self) -> None:
+        async def run() -> None:
+            mgr = self.mcp.SessionManager(
+                max_sessions=0, idle_ttl=300.0, idle_trim_ttl=60.0, is_termux=True
+            )
+            now = time.monotonic()
+            orig_used = now - 90
+            s = DummySession("/trim", orig_used, busy=False)
+            mgr._sessions = {"/trim": s}
+
+            evicted = await mgr.reap_idle()
+            self.assertEqual(evicted, [])
+            self.assertEqual(s.trim_calls, 1)
+            self.assertTrue(s._trimmed_since_use)
+            self.assertEqual(s.last_used, orig_used)
+
+            # Second sweep must not trim again.
+            await mgr.reap_idle()
+            self.assertEqual(s.trim_calls, 1)
+
+            # Full idle_ttl still evicts the trimmed session.
+            s.last_used = now - 350
+            evicted = await mgr.reap_idle()
+            self.assertEqual(evicted, ["/trim"])
+            self.assertTrue(s.killed)
+
+        asyncio.run(run())
+
 
 class LiveJuliaIntegrationTests(unittest.TestCase):
     @classmethod
@@ -153,7 +196,7 @@ class LiveJuliaIntegrationTests(unittest.TestCase):
         env = {
             k: v
             for k, v in os.environ.items()
-            if k not in ("OPENBLAS_NUM_THREADS", "JULIA_IMAGE_THREADS")
+            if k not in ("OPENBLAS_NUM_THREADS", "JULIA_IMAGE_THREADS", "MALLOC_ARENA_MAX")
         }
         proc = subprocess.run(
             [
@@ -161,7 +204,7 @@ class LiveJuliaIntegrationTests(unittest.TestCase):
                 str(RUNNER_PATH),
                 "--wake-lock",
                 "--eval",
-                'println(ENV["OPENBLAS_NUM_THREADS"], ",", ENV["JULIA_IMAGE_THREADS"])',
+                'println(ENV["OPENBLAS_NUM_THREADS"], ",", ENV["JULIA_IMAGE_THREADS"], ",", ENV["MALLOC_ARENA_MAX"])',
             ],
             env=env,
             capture_output=True,
@@ -169,9 +212,10 @@ class LiveJuliaIntegrationTests(unittest.TestCase):
             timeout=120,
             check=True,
         )
-        self.assertEqual(proc.stdout.strip(), "1,1")
+        self.assertEqual(proc.stdout.strip(), "1,1,2")
         self.assertIn("blas_threads=1", proc.stderr)
         self.assertIn("image_threads=1", proc.stderr)
+        self.assertIn("malloc_arena=2", proc.stderr)
 
     def test_mcp_live_opt_env_sigint_rss_and_sigkill(self) -> None:
         has_wake = bool(shutil.which("termux-wake-lock") and shutil.which("termux-wake-unlock"))
@@ -181,11 +225,14 @@ class LiveJuliaIntegrationTests(unittest.TestCase):
             async def run() -> None:
                 old_openblas = os.environ.pop("OPENBLAS_NUM_THREADS", None)
                 old_image = os.environ.pop("JULIA_IMAGE_THREADS", None)
+                old_arena = os.environ.pop("MALLOC_ARENA_MAX", None)
                 mgr = self.mcp.SessionManager(
                     julia_args=("--threads=1", "--startup-file=no"),
                     max_sessions=2,
                     idle_ttl=900.0,
+                    idle_trim_ttl=120.0,
                     sigint_grace=5.0,
+                    heap_size_hint="1200M",
                     opt_level="1",
                     is_termux=True,
                 )
@@ -194,14 +241,29 @@ class LiveJuliaIntegrationTests(unittest.TestCase):
                         session = await mgr.get_or_create(tmp, julia_cmd=str(JULIA_BIN))
                         info = await session.execute(
                             'println(getpid(), ",", Base.JLOptions().opt_level, ",", '
+                            'Int(Base.JLOptions().heap_size_hint ÷ (1024^2)), ",", '
                             'get(ENV, "OPENBLAS_NUM_THREADS", ""), ",", '
-                            'get(ENV, "JULIA_IMAGE_THREADS", ""))',
+                            'get(ENV, "JULIA_IMAGE_THREADS", ""), ",", '
+                            'get(ENV, "MALLOC_ARENA_MAX", ""))',
                             timeout=60.0,
                         )
-                        pid_s, opt_s, blas_s, img_s = info.strip().split(",")
+                        pid_s, opt_s, heap_s, blas_s, img_s, arena_s = info.strip().split(",")
                         self.assertEqual(opt_s, "1")
+                        self.assertEqual(heap_s, "1200")
                         self.assertEqual(blas_s, "1")
                         self.assertEqual(img_s, "1")
+                        self.assertEqual(arena_s, "2")
+
+                        # Allocate and release ~80 MiB, then run idle trim_memory().
+                        await session.execute(
+                            "let buf = [fill(1.0, 1_310_720) for _ in 1:8]; println(length(buf)); end",
+                            timeout=30.0,
+                        )
+                        rss_before, rss_after = await session.trim_memory()
+                        self.assertIsNotNone(rss_before)
+                        self.assertIsNotNone(rss_after)
+                        self.assertTrue(session.is_alive())
+                        self.assertTrue(session._trimmed_since_use)
 
                         listing = await self.mcp.call_julia_list_sessions(mgr)
                         self.assertIn("rss=", listing)
@@ -241,6 +303,8 @@ class LiveJuliaIntegrationTests(unittest.TestCase):
                         os.environ["OPENBLAS_NUM_THREADS"] = old_openblas
                     if old_image is not None:
                         os.environ["JULIA_IMAGE_THREADS"] = old_image
+                    if old_arena is not None:
+                        os.environ["MALLOC_ARENA_MAX"] = old_arena
 
             asyncio.run(run())
         finally:

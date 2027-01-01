@@ -189,6 +189,30 @@ def check_live_julia() -> None:
             report("OK", f"julia pid={pid}", f"VmRSS={rss:.0f} MiB — {cmdline[:90]}")
 
 
+def check_depot(measure_size: bool) -> None:
+    depot = Path.home() / ".julia"
+    compiled = depot / "compiled"
+    if compiled.is_dir():
+        versions = sorted(p.name for p in compiled.iterdir() if p.is_dir())
+        active = "v1.13"
+        stale = [v for v in versions if v != active]
+        active_count = sum(1 for _ in (compiled / active).iterdir()) if (compiled / active).is_dir() else 0
+        if stale:
+            report("WARN", "compiled caches", f"active {active} ({active_count} pkgs); stale: {', '.join(stale)}")
+        else:
+            report("OK", "compiled caches", f"{active} ({active_count} pkgs), no stale minor dirs")
+    if measure_size and depot.is_dir():
+        res = subprocess.run(["du", "-sm", str(depot)], capture_output=True, text=True, timeout=60, check=False)
+        if res.returncode == 0 and res.stdout.strip():
+            size_mib = int(res.stdout.split()[0])
+            size_gib = size_mib / 1024.0
+            level = "WARN" if size_gib > 4.0 else "OK"
+            hint = " (consider running Pkg.gc())" if size_gib > 4.0 else ""
+            report(level, "julia depot size", f"{size_gib:.2f} GiB at {depot}{hint}")
+        else:
+            report("WARN", "julia depot size", "du failed")
+
+
 def probe_julia() -> None:
     if not WRAPPER.is_file():
         report("FAIL", "julia probe", "wrapper missing")
@@ -202,14 +226,19 @@ def probe_julia() -> None:
             "OPENBLAS_NUM_THREADS",
             "JULIA_IMAGE_THREADS",
             "JULIA_HEAP_SIZE_HINT",
+            "MALLOC_ARENA_MAX",
+            "JULIA_GC_THREADS",
         )
     }
     code = (
         "using LinearAlgebra; "
+        "opts = Base.JLOptions(); "
         'println(join((VERSION, Threads.nthreads(), BLAS.get_num_threads(), '
         'get(ENV, "JULIA_IMAGE_THREADS", "unset"), '
         'get(ENV, "JULIA_NUM_PRECOMPILE_TASKS", "unset"), '
-        'Int(Base.JLOptions().heap_size_hint ÷ (1024^2)), '
+        'get(ENV, "MALLOC_ARENA_MAX", "unset"), '
+        'opts.nmarkthreads, opts.nsweepthreads, '
+        'Int(opts.heap_size_hint ÷ (1024^2)), '
         'Base.find_package("Revise") !== nothing), "|"))'
     )
     has_wake = bool(shutil.which("termux-wake-lock") and shutil.which("termux-wake-unlock"))
@@ -227,22 +256,27 @@ def probe_julia() -> None:
         report("FAIL", "julia probe", res.stderr.strip()[-200:])
         return
     line = res.stdout.strip().splitlines()[-1]
-    ver, threads, blas, img, pre, heap, revise = line.split("|")
-    expected = ("2", "1", "1", "1", "1500", "true")
-    actual = (threads, blas, img, pre, heap, revise)
-    detail = f"Julia={ver} threads={threads} blas={blas} img={img} precompile={pre} heap={heap}MiB revise={revise}"
+    ver, threads, blas, img, pre, arena, nmark, nsweep, heap, revise = line.split("|")
+    expected = ("2", "1", "1", "1", "2", "2", "0", "1500", "true")
+    actual = (threads, blas, img, pre, arena, nmark, nsweep, heap, revise)
+    detail = (
+        f"Julia={ver} threads={threads} blas={blas} img={img} precompile={pre} "
+        f"arena={arena} gc={nmark},{nsweep} heap={heap}MiB revise={revise}"
+    )
     report("OK" if actual == expected else "FAIL", "julia probe", detail)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe-julia", action="store_true", help="launch one cold Julia check")
+    parser.add_argument("--check-depot", action="store_true", help="measure ~/.julia size with du")
     parser.add_argument("--fix-stale-locks", action="store_true", help="remove dead wake-lock PID files")
     args = parser.parse_args()
 
     check_launcher()
     check_agent_patches()
     check_luxlib()
+    check_depot(measure_size=args.check_depot)
     check_system_and_locks(fix_stale_locks=args.fix_stale_locks)
     check_live_julia()
     if args.probe_julia:

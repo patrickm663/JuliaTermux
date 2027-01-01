@@ -8,7 +8,7 @@ Cross-platform agent harness code stays in `~/.agents` (`patrickm663/agent-skill
 
 ```sh
 bash scripts/apply_all.sh --verify
-python3 -B scripts/doctor.py --probe-julia
+python3 -B scripts/doctor.py --probe-julia --check-depot
 ```
 
 `scripts/apply_all.sh` applies the host launcher defaults and `~/.agents` patches, runs `scripts/doctor.py`, and (with `--verify`) runs `verify.sh`, the byte-for-byte patch round-trip verifier, `test_luxlib`, and `scripts/test_agent_skills_patches.py`.
@@ -21,15 +21,17 @@ python3 -B scripts/doctor.py --probe-julia
   - `JULIA_NUM_PRECOMPILE_TASKS=1`
   - `OPENBLAS_NUM_THREADS=1`
   - `JULIA_IMAGE_THREADS=1`
-  - `--heap-size-hint=1500M` (soft GC target)
+  - `MALLOC_ARENA_MAX=2` (caps glibc `ptmalloc2` arena fragmentation)
+  - `--gcthreads=2,0` (matches the 2 Julia threads instead of auto-sizing to 4)
+  - `--heap-size-hint=1500M` (soft GC target; warm MCP sessions tighten this to `1200M`)
 - Run `bash verify.sh` (which calls [check.sh](check.sh)) to verify defaults, overrides, `configure.py undo`/`apply` round-trips, and `cpu_report()`. Original pre-patch launcher backups remain in `logs/julia.original` and `logs/update-julia.sh.original`.
 
 ## Agent harness patches (`~/.agents`)
 
 Canonical diffs targeting `patrickm663/agent-skills` live under `patches/agent-skills/`:
 
-- [01-julia-mcp-termux-resilience.patch](patches/agent-skills/01-julia-mcp-termux-resilience.patch) — adds env-configurable defaults to `julia_mcp_server.py` (Termux: 180 s default timeout, LRU cap of 2 sessions, 900 s idle TTL reaper, `-O1` warm sessions, `OPENBLAS_NUM_THREADS=1`, `JULIA_IMAGE_THREADS=1`; Arch Linux: unchanged). Also enables `Base.exit_on_sigint(false)` so execution timeouts send `SIGINT` first to preserve the warm session, reports `VmRSS` and `idle_s` in `julia_list_sessions`, and flags `SIGKILL` (`returncode=-9`/`137`) as likely Android LMK/OOM kills.
-- [02-sciml-termux-workbench-alignment.patch](patches/agent-skills/02-sciml-termux-workbench-alignment.patch) — exports `OPENBLAS_NUM_THREADS=1` and `JULIA_IMAGE_THREADS=1` in `scripts/julia-sciml-run.sh` and updates `SKILL.md` to match versioned `LuxLib` copies and `PrecompileTools.jl` guidance.
+- [01-julia-mcp-termux-resilience.patch](patches/agent-skills/01-julia-mcp-termux-resilience.patch) — adds env-configurable defaults to `julia_mcp_server.py` (Termux: 180 s default timeout, LRU cap of 2 sessions, 900 s idle TTL reaper, 120 s idle `GC.gc(true)` + `malloc_trim(0)` shrink, `1200M` heap hint, `-O1` warm sessions, `OPENBLAS_NUM_THREADS=1`, `JULIA_IMAGE_THREADS=1`, `MALLOC_ARENA_MAX=2`; Arch Linux: unchanged). Also enables `Base.exit_on_sigint(false)` so execution timeouts send `SIGINT` first to preserve the warm session, reports `VmRSS` and `idle_s` in `julia_list_sessions`, and flags `SIGKILL` (`returncode=-9`/`137`) as likely Android LMK/OOM kills.
+- [02-sciml-termux-workbench-alignment.patch](patches/agent-skills/02-sciml-termux-workbench-alignment.patch) — exports `OPENBLAS_NUM_THREADS=1`, `JULIA_IMAGE_THREADS=1`, and `MALLOC_ARENA_MAX=2` in `scripts/julia-sciml-run.sh` and updates `SKILL.md` to match versioned `LuxLib` copies, GC/depot hygiene, and `PrecompileTools.jl` guidance.
 
 Manage and test them from this repository:
 
@@ -80,6 +82,20 @@ A cold `ReTestItems` run on [native/test/decay_test.jl](native/test/decay_test.j
 | 8 | 110 ms | 390 MiB | 188 ms | 387 MiB |
 
 Two threads is the best default when Android restricts background cpusets to the two 2.2 GHz cores (`6-7`), while 4–8 threads scale up to 3.4× faster when all eight cores (`0-7`) are available. Earlier exploratory datasets remain at [baseline.csv](baseline.csv), [session_latency.csv](session_latency.csv), and [opt-comparison.csv](opt-comparison.csv).
+
+## GC and glibc allocator tuning (`gc-comparison.csv`)
+
+[scripts/gc_compare.py](scripts/gc_compare.py) runs [scripts/gc_bench.jl](scripts/gc_bench.jl) (multi-threaded array churn mixed with `TermuxDecay.DecayLab.check()`, 2 threads, 2 interleaved repeats) across `MALLOC_ARENA_MAX`, `--gcthreads`, and `ccall(:malloc_trim, Cint, (Csize_t,), 0)`:
+
+| Config | Median elapsed | Median GC % | Median peak RSS | RSS after GC → `malloc_trim(0)` | Reclaimed |
+|---|---:|---:|---:|---:|---:|
+| `baseline` (auto GC, default arenas) | 1.604 s | 20.7% | 551.4 MiB | 390.8 → 358.8 MiB | 32.1 MiB |
+| `arena2_auto` (`MALLOC_ARENA_MAX=2`) | 1.478 s | 20.3% | 550.7 MiB | 382.3 → 357.8 MiB | 24.6 MiB |
+| `arena2_gc2_0` (`MALLOC_ARENA_MAX=2`, `--gcthreads=2,0`) | **1.453 s** | 19.5% | **546.8 MiB** | 431.3 → 358.2 MiB | **73.1 MiB** |
+| `arena2_gc2_1` (`MALLOC_ARENA_MAX=2`, `--gcthreads=2,1`) | 1.576 s | 18.7% | 551.9 MiB | 424.9 → 358.0 MiB | 66.9 MiB |
+| `arena2_gc1_0` (`MALLOC_ARENA_MAX=2`, `--gcthreads=1,0`) | 1.658 s | 26.6% | 557.3 MiB | 372.5 → 358.0 MiB | 14.5 MiB |
+
+`MALLOC_ARENA_MAX=2` with `--gcthreads=2,0` was the fastest (−9.4% vs baseline) with the lowest peak RSS, and `malloc_trim(0)` consistently returned freed glibc arena pages back to Android (median 73.1 MiB reclaimed on the winning config, up to 102 MiB).
 
 ## Optional shell-only warm worker (`jwarm`)
 
