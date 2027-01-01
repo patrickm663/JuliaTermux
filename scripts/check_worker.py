@@ -10,7 +10,7 @@ cli = root / "jwarm"
 
 
 def call(*args, cwd=None, expected=0):
-    result = subprocess.run([cli, "--project", root, *args], capture_output=True, text=True,
+    result = subprocess.run([cli, "--project", root / "benchmarks", *args], capture_output=True, text=True,
                             cwd=cwd, timeout=90)
     assert result.returncode == expected, result
     return result

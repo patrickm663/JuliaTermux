@@ -84,13 +84,13 @@ def main() -> int:
                 str(JULIA),
                 "--startup-file=no",
                 "--compiled-modules=existing",
-                "--project=native",
+                "--project=benchmarks/native",
                 "--threads=2",
                 "--heap-size-hint=1500M",
             ]
             if gcthreads is not None:
                 cmd.append(f"--gcthreads={gcthreads}")
-            cmd.extend(["scripts/gc_bench.jl", name, str(rep)])
+            cmd.extend(["benchmarks/gc_bench.jl", name, str(rep)])
             proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180, check=False)
             if proc.returncode != 0:
                 print(f"FAILED {name} rep={rep}: {proc.stderr}", flush=True)

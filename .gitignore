@@ -2,4 +2,4 @@
 __pycache__/
 *.pyc
 /build/
-/native/Manifest.toml
+/benchmarks/native/Manifest.toml

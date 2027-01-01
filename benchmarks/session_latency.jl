@@ -1,6 +1,6 @@
 # Time the same synthetic workload before and after compilation in one process.
 start = time_ns()
-include("../warmup.jl")
+include("warmup.jl")
 first_s = (time_ns() - start) / 1e9
 
 function measure()

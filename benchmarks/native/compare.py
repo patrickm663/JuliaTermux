@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 
-root = Path(__file__).resolve().parents[1]
+root = Path(__file__).resolve().parents[2]
 julia = Path.home() / ".local/bin/julia"
 
 
@@ -52,7 +52,7 @@ def run(group, cases, out_dir):
         total = len(cases)
         for i, (mode, threads, mask) in enumerate(cases, 1):
             output = Path(tmp) / str(i)
-            project = "native" if mode == "native" else "."
+            project = "benchmarks/native" if mode == "native" else "benchmarks"
             cmd = [
                 "taskset", "-c", mask, str(julia), "--startup-file=no",
                 "--compiled-modules=existing", f"--project={project}",
@@ -60,7 +60,7 @@ def run(group, cases, out_dir):
             ]
             if mode == "O1":
                 cmd.append("-O1")
-            cmd.extend(["native/measure.jl", mode, str(output)])
+            cmd.extend(["benchmarks/native/measure.jl", mode, str(output)])
             env = dict(os.environ, OPENBLAS_NUM_THREADS="1", JULIA_IMAGE_THREADS="1")
             start = time.monotonic()
             with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, text=True) as proc:
