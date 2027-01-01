@@ -282,6 +282,8 @@ unset LD_PRELOAD LD_LIBRARY_PATH
 # Termux defaults. Later Julia command-line options take precedence.
 export JULIA_NUM_THREADS="\${JULIA_NUM_THREADS:-2}"
 export JULIA_NUM_PRECOMPILE_TASKS="\${JULIA_NUM_PRECOMPILE_TASKS:-1}"
+export OPENBLAS_NUM_THREADS="\${OPENBLAS_NUM_THREADS:-1}"
+export JULIA_IMAGE_THREADS="\${JULIA_IMAGE_THREADS:-1}"
 set -- "--heap-size-hint=\${JULIA_HEAP_SIZE_HINT:-1500M}" "\$@"
 export JULIA_SSL_CA_ROOTS_PATH="\${JULIA_SSL_CA_ROOTS_PATH:-$CA_CERT}"
 exec "\$HOME/.local/opt/julia-$TARGET_VERSION/bin/julia" "\$@"
