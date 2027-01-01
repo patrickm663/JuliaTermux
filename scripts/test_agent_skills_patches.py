@@ -20,6 +20,7 @@ AGENTS = Path.home() / ".agents"
 MCP_PATH = AGENTS / "julia-sciml" / "scripts" / "julia_mcp_server.py"
 GUARD_PATH = AGENTS / "julia-sciml" / "scripts" / "guard_bash.py"
 QUIET_PKG_PATH = AGENTS / "julia-sciml" / "scripts" / "quiet_pkg.jl"
+SESSION_CTX_PATH = AGENTS / "julia-sciml" / "scripts" / "session_context.py"
 RUNNER_PATH = AGENTS / "skills" / "sciml-termux-workbench" / "scripts" / "julia-sciml-run.sh"
 JULIA_BIN = Path.home() / ".local" / "bin" / "julia"
 
@@ -74,6 +75,7 @@ class ConfigAndEvictionTests(unittest.TestCase):
         self.assertEqual(termux["max_sessions"], 2)
         self.assertEqual(termux["idle_ttl"], 900.0)
         self.assertEqual(termux["idle_trim_ttl"], 120.0)
+        self.assertEqual(termux["trim_rss_mib"], 900.0)
         self.assertEqual(termux["sigint_grace"], 3.0)
         self.assertEqual(termux["heap_size_hint"], "1200M")
         self.assertEqual(termux["opt_level"], "1")
@@ -85,6 +87,7 @@ class ConfigAndEvictionTests(unittest.TestCase):
         self.assertEqual(arch["max_sessions"], 0)
         self.assertEqual(arch["idle_ttl"], 0.0)
         self.assertEqual(arch["idle_trim_ttl"], 0.0)
+        self.assertEqual(arch["trim_rss_mib"], 0.0)
         self.assertEqual(arch["sigint_grace"], 3.0)
         self.assertIsNone(arch["heap_size_hint"])
         self.assertIsNone(arch["opt_level"])
@@ -97,6 +100,7 @@ class ConfigAndEvictionTests(unittest.TestCase):
                 "JULIA_MCP_MAX_SESSIONS": "0",
                 "JULIA_MCP_IDLE_TTL": "120",
                 "JULIA_MCP_IDLE_TRIM_TTL": "0",
+                "JULIA_MCP_TRIM_RSS_MIB": "0",
                 "JULIA_MCP_SIGINT_GRACE": "5",
                 "JULIA_MCP_HEAP_SIZE_HINT": "off",
                 "JULIA_MCP_OPT_LEVEL": "",
@@ -109,6 +113,7 @@ class ConfigAndEvictionTests(unittest.TestCase):
         self.assertEqual(over["max_sessions"], 0)
         self.assertEqual(over["idle_ttl"], 120.0)
         self.assertEqual(over["idle_trim_ttl"], 0.0)
+        self.assertEqual(over["trim_rss_mib"], 0.0)
         self.assertEqual(over["sigint_grace"], 5.0)
         self.assertIsNone(over["heap_size_hint"])
         self.assertIsNone(over["opt_level"])
@@ -356,6 +361,17 @@ class LiveJuliaIntegrationTests(unittest.TestCase):
                         self.assertEqual(len(shared), 1)
                         self.assertGreater(shared[0]["rss_mib"], 0.0)
 
+                        # session_context.py reports the running shared daemon.
+                        (Path(ptmp) / "Project.toml").write_text("[deps]\n", encoding="utf-8")
+                        ctx_env = dict(os.environ, JULIA_MCP_DAEMON_DIR=str(daemon_dir))
+                        ctx_proc = subprocess.run(
+                            [sys.executable, "-B", str(SESSION_CTX_PATH), "--agent", "agy"],
+                            input=json.dumps({"cwd": ptmp}),
+                            env=ctx_env, capture_output=True, text=True, check=True,
+                        )
+                        ctx_text = json.loads(ctx_proc.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+                        self.assertIn("Shared daemon: 1 warm session", ctx_text)
+
                         # Local temp session (env_path=None) stays outside shared daemon.
                         temp_out = await self.mcp.call_julia_eval(
                             local_mgr,
@@ -402,6 +418,7 @@ class LiveJuliaIntegrationTests(unittest.TestCase):
                     max_sessions=2,
                     idle_ttl=900.0,
                     idle_trim_ttl=120.0,
+                    trim_rss_mib=1.0,
                     sigint_grace=5.0,
                     heap_size_hint="1200M",
                     opt_level="1",
@@ -427,6 +444,9 @@ class LiveJuliaIntegrationTests(unittest.TestCase):
                         self.assertEqual(img_s, "1")
                         self.assertEqual(arena_s, "2")
                         self.assertEqual(mask_s, "6-7")
+
+                        # High-watermark auto-trim fires automatically after execute().
+                        self.assertTrue(session._trimmed_since_use)
 
                         # Allocate and release ~80 MiB, then run idle trim_memory().
                         await session.execute(

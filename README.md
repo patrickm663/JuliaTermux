@@ -132,9 +132,10 @@ Reproduce with `python3 -B benchmarks/gc_compare.py`. Earlier exploratory runs l
 
 If you use [`patrickm663/agent-skills`](https://github.com/patrickm663/agent-skills) (`~/.agents`), this repository serves as the Termux source of truth for its Julia harness patches under `patches/agent-skills/` (all Termux defaults stay neutral on Arch Linux):
 
-- **`01-julia-mcp-termux-resilience.patch`** — shared per-config warm MCP daemon across conversations and subagents (`JULIA_MCP_SHARED_DAEMON=1`, `--daemon-status` / `--daemon-stop`), big-core pinning (`JULIA_MCP_BIG_CORES`), 180 s timeout with `SIGINT` soft recovery, LRU cap of 2 sessions, 120 s idle `GC.gc(true)` + `malloc_trim(0)`, 900 s idle eviction, `1200M` heap hint, `-O1` warm sessions, `VmRSS` reporting, and `SIGKILL` LMK/OOM diagnostics.
+- **`01-julia-mcp-termux-resilience.patch`** — shared per-config warm MCP daemon across conversations and subagents (`JULIA_MCP_SHARED_DAEMON=1`, `--daemon-status` / `--daemon-stop`), big-core pinning (`JULIA_MCP_BIG_CORES`), 180 s timeout with `SIGINT` soft recovery, LRU cap of 2 sessions, high-watermark auto-trim (`JULIA_MCP_TRIM_RSS_MIB=900`), 120 s idle `GC.gc(true)` + `malloc_trim(0)`, 900 s idle eviction, `1200M` heap hint, `-O1` warm sessions, `VmRSS` reporting, and `SIGKILL` LMK/OOM diagnostics.
 - **`02-sciml-termux-workbench-alignment.patch`** — exports `OPENBLAS_NUM_THREADS=1`, `JULIA_IMAGE_THREADS=1`, and `MALLOC_ARENA_MAX=2` in `julia-sciml-run.sh`, adds `--big-cores`, `--cpus <mask>`, and `--compile-min`, and aligns `SKILL.md` with versioned `LuxLib` and `PrecompileTools.jl`.
 - **`03-julia-sciml-quiet-pkg-gc-and-compile-min.patch`** — adds `gc` (`Pkg.gc`) to `quiet_pkg.jl`, blocks unredirected `Pkg.gc()` in `guard_bash.py`, and recommends `--compile=min --startup-file=no` for one-shot `Pkg` runs.
+- **`04-julia-sciml-session-context-daemon-status.patch`** — reports warm shared-daemon sessions and RSS in the `SessionStart` hook (`session_context.py`).
 
 Apply and verify everything in one command (skips `~/.agents` steps automatically if `~/.agents` is not cloned):
 
@@ -143,6 +144,17 @@ bash scripts/apply_all.sh --verify
 ```
 
 See [AGENTS.md](AGENTS.md) if you are an AI agent working in this repository.
+
+## Offline-first project scaffolder
+
+Create a new Julia 1.13 project pre-wired with `PrecompileTools.@compile_workload`, `ReTestItems`, and automatic local `Manifest.toml` reuse from `~/research/`:
+
+```sh
+python3 -B scripts/new_project.py ~/research/my-lab --deps OrdinaryDiffEqTsit5,ForwardDiff
+python3 -B scripts/new_project.py ~/research/my-ude --deps Lux,ForwardDiff --luxlib
+```
+
+Pass `--no-resolve` to write files without running Julia. Use `python3 -B scripts/doctor.py --check-depot` to see depot totals, the top 5 largest directories under `artifacts/` and `compiled/v1.13/`, and the count of reusable local manifests.
 
 For standalone terminal scripting without MCP, [scripts/jwarm](scripts/jwarm) provides an optional shell-only warm worker with idle shutdown, optional `--revise`, and shared wake locks:
 
@@ -172,7 +184,7 @@ JuliaTermux/
 ├── patches/
 │   ├── LuxLib-1.16.0/         # Historical LuxLib diffs
 │   └── agent-skills/          # Canonical patches for ~/.agents (patrickm663/agent-skills)
-├── scripts/                   # apply_all.sh, apply_agent_skills.py, doctor.py, jwarm & tests
+├── scripts/                   # apply_all.sh, apply_agent_skills.py, doctor.py, new_project.py, jwarm & tests
 ├── benchmarks/                # Synthetic SciML ODE + ForwardDiff, PrecompileTools & GC suite
 └── results/                   # Measured CSV outputs referenced above
 ```

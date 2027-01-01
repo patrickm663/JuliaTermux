@@ -22,7 +22,7 @@ Keep all `LuxLib` tooling, tests, workflow, and `~/.julia/dev/LuxLib*` intact.
 
 - **No `proot`:** Target native Termux glibc (`$PREFIX/glibc/lib`) and packages (`pkg`).
 - **Keep launchers in sync:** Any change to `launcher/defaults.sh` or `launcher/update-julia.sh` must keep `launcher/update-julia.sh` and `~/update-julia.sh` byte-identical (`diff -u ~/update-julia.sh launcher/update-julia.sh`) and stay cleanly reversible via `launcher/configure.py undo` / `launcher/configure.py apply`.
-- **Canonical `~/.agents` patches:** Maintain `patches/agent-skills/01-*.patch`, `02-*.patch`, and `03-*.patch` as clean, disjoint cumulative diffs against `~/.agents` baseline `81ef0e9`. Never edit symlink targets in agent config folders directly; edit `~/.agents`, regenerate diffs here, and confirm `scripts/apply_agent_skills.py verify` passes byte-for-byte.
+- **Canonical `~/.agents` patches:** Maintain `patches/agent-skills/01-*.patch` through `04-*.patch` as clean, disjoint cumulative diffs against `~/.agents` baseline `81ef0e9`. Never edit symlink targets in agent config folders directly; edit `~/.agents`, regenerate diffs here, and confirm `scripts/apply_agent_skills.py verify` passes byte-for-byte.
 - **Cold-start strategy:** Prefer native Julia 1.13 `PrecompileTools.jl` package images (see `benchmarks/native/`) over `PackageCompiler.jl`.
 - **Wake locks and logs:** Hold a PID-refcounted `termux-wake-lock` (`$TMPDIR/termux-wake-lock.pids`) around Julia runs so Android does not throttle JIT compilation. Redirect verbose Julia/`Pkg` output to `logs/` (gitignored; preserve `logs/julia.original` and `logs/update-julia.sh.original`).
 - **Hygiene and commits:** Remove stray `__pycache__`/`.pyc` files before committing (`python3 -B`). Follow `clean-commits` (`Type(scope): subject`, body lines at most 72 characters).
@@ -53,6 +53,7 @@ termux-wake-lock && trap 'termux-wake-unlock' EXIT
 | Host launcher & installer | `launcher/` (`update-julia.sh`, `defaults.sh`, `configure.py`, `check.sh`, `verify.sh`) |
 | `~/.agents` patches & applier | `patches/agent-skills/`, `scripts/apply_agent_skills.py`, `scripts/test_agent_skills_patches.py` |
 | Health check & one-shot setup | `scripts/doctor.py`, `scripts/apply_all.sh` |
+| Offline-first project scaffolder | `scripts/new_project.py`, `scripts/test_new_project.py` |
 | Android CPU & `LuxLib` workaround | `luxlib/` (`cpu.jl`, `apply_luxlib.py`, `test_luxlib.py`, `check_upstream.jl`, `check_cpu.jl`) |
 | Benchmarks & saved CSVs | `benchmarks/`, `results/` |
 | Optional shell-only warm worker | `scripts/jwarm`, `scripts/worker.jl`, `scripts/check_worker.py`, `benchmarks/.jwarm.jl` |
