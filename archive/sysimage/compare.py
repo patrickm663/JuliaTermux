@@ -1,4 +1,5 @@
-"""Compare checked synthetic fits in fresh stock and custom Julia processes."""
+"""Compare checked synthetic fits in fresh Julia processes with optional startup settings."""
+import argparse
 import csv
 import os
 from pathlib import Path
@@ -8,11 +9,19 @@ import subprocess
 import tempfile
 import time
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--opt-level", action="store_true",
+                    help="compare stock Julia with -O1 using existing caches only")
+opt = parser.parse_args().opt_level
+variant = "O1" if opt else "image"
+prefix = "opt" if opt else "compare"
+report = "opt-comparison.csv" if opt else "image-comparison.csv"
+
 root = Path(__file__).resolve().parents[1]
 os.chdir(root)
 julia = Path.home()/".local/bin/julia"
 image = root/"build/sciml.so"
-if not image.is_file():
+if not opt and not image.is_file():
     raise SystemExit("Build the image with bash sysimage/build.sh first")
 logs = root/"logs"
 logs.mkdir(exist_ok=True)
@@ -22,13 +31,17 @@ reference = None
 subprocess.run(["termux-wake-lock"], check=True)
 try:
     with tempfile.TemporaryDirectory() as tmp:
-        for index, mode in enumerate(["stock","image","image","stock","stock","image"], 1):
+        for index, mode in enumerate(["stock", variant, variant, "stock", "stock", variant], 1):
             output = Path(tmp)/f"fits-{index}"
             cmd = [julia, "--startup-file=no", "--project=."]
-            if mode == "image":
+            if opt:
+                cmd.insert(1, "--compiled-modules=existing")
+                if mode == variant:
+                    cmd.append("-O1")
+            elif mode == "image":
                 cmd.append(f"-J{image}")
             cmd.extend(["sysimage/measure.jl", output])
-            log = logs/f"compare-{index}.log"
+            log = logs/f"{prefix}-{index}.log"
             with log.open("w") as err:
                 start = time.monotonic()
                 with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE,
@@ -50,10 +63,10 @@ try:
             print(f"{index} {mode} first {first:.3f}s, warm {repeated:.3f}s", flush=True)
 finally:
     subprocess.run(["termux-wake-unlock"], check=True)
-with (logs/"image-comparison.csv").open("w", newline="") as file:
+with (logs/report).open("w", newline="") as file:
     writer = csv.writer(file)
     writer.writerow("run,mode,julia,threads,launch_to_result_s,median_repeat_s,peak_mib,max_abs_diff".split(","))
     writer.writerows(rows)
-for mode in ("stock", "image"):
+for mode in ("stock", variant):
     print(mode, "median seconds to first checked batch",
           statistics.median(row[4] for row in rows if row[1] == mode))
