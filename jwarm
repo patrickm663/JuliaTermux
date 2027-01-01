@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Run trusted, non-interactive Julia jobs on a shared project worker."""
+import argparse
+from contextlib import contextmanager
+import os
+import fcntl
+import hashlib
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+worker = Path(__file__).resolve().parent / "scripts/worker.jl"
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--project", type=Path, default=Path.cwd())
+parser.add_argument("--idle", type=int, default=600, help="idle seconds after startup or a job")
+parser.add_argument("--revise", action="store_true", help="load Revise at startup")
+# Leave flags after the command untouched, including script arguments.
+split = next((i for i, arg in enumerate(sys.argv[1:], 1)
+              if arg in ("start", "stop", "status", "run", "-e")), len(sys.argv))
+options = parser.parse_args(sys.argv[1:split])
+args = sys.argv[split:]
+if options.idle < 1:
+    parser.error("--idle must be positive")
+root = options.project.resolve()
+if not any((root / name).is_file() for name in ("Project.toml", "JuliaProject.toml")):
+    parser.error(f"No project in {root}. Use --project DIR.")
+key = hashlib.sha256(bytes(root)).hexdigest()[:12]
+state = Path.home() / ".cache" / f"jwarm-{key}"
+state.mkdir(mode=0o700, parents=True, exist_ok=True)
+address = state / "worker.sock"
+log = state / "worker.log"
+
+
+@contextmanager
+def awake():
+    # Share Termux's single wake lock with the SciML runner and Julia MCP.
+    directory = Path(tempfile.gettempdir()) / "termux-wake-lock.pids"
+    directory.mkdir(exist_ok=True)
+    marker = directory / str(os.getpid())
+    marker.touch()
+    try:
+        subprocess.run(["termux-wake-lock"], check=True)
+        yield
+    finally:
+        marker.unlink(missing_ok=True)
+        for other in directory.iterdir():
+            if other.name.isdecimal() and Path("/proc", other.name).exists():
+                break
+        else:
+            subprocess.run(["termux-wake-unlock"], check=True)
+
+
+def request(*fields):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.connect(str(address))
+        data = "\0".join(map(str, fields)).encode()
+        client.sendall(len(data).to_bytes(4, "big") + data)
+        with client.makefile() as stream:
+            reply = stream.readline().strip()
+        if not reply:
+            raise SystemExit(f"Worker disconnected. Check {log}")
+        return reply
+
+
+def start():
+    # Julia inherits the lock. A crash releases it even if the socket remains.
+    with (state / "lock").open("a") as lock, log.open("ab") as output:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(request("status"))
+            return
+        address.unlink(missing_ok=True)
+        proc = subprocess.Popen(
+            [Path.home()/".local/bin/julia", "--startup-file=no", "--project=.",
+             worker, address, str(options.idle), str(int(options.revise))], cwd=root, start_new_session=True,
+            stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+            pass_fds=(lock.fileno(),))
+        while not address.exists():
+            if proc.poll() is not None:
+                raise SystemExit(f"Startup failed. Check {log}")
+            time.sleep(0.1)
+        print(request("status"))
+
+
+def main(args):
+    if args in (["start"], ["stop"]):
+        # Serialise lifecycle commands, including an immediate stop/start pair.
+        with (state / "control").open("a") as control:
+            fcntl.flock(control, fcntl.LOCK_EX)
+            if args == ["start"]:
+                with awake():
+                    start()
+            else:
+                print(request("stop"))
+                with (state / "lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+    elif args == ["status"]:
+        print(request("status"))
+    elif len(args) >= 2 and args[0] in ("run", "-e"):
+        kind, source, *argv = args
+        if kind == "run":
+            source = Path(source).absolute()
+        with awake(), tempfile.TemporaryDirectory(dir=state) as tmp:
+            reply = request(kind, tmp, Path.cwd(), source, *argv)
+            for name, stream in (("out", sys.stdout), ("err", sys.stderr)):
+                with (Path(tmp)/name).open("rb") as data:
+                    shutil.copyfileobj(data, stream.buffer)
+            return int(reply != "ok")
+    else:
+        raise SystemExit("Usage: jwarm start | status | stop | run FILE [ARGS...] | -e CODE [ARGS...]")
+
+
+try:
+    sys.exit(main(args))
+except (FileNotFoundError, ConnectionRefusedError):
+    raise SystemExit(f"Worker unavailable. Run jwarm start or check {log}")
