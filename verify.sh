@@ -16,9 +16,11 @@ if grep -q '^# Termux defaults' "$tmp/.local/bin/julia"; then exit 1; fi
 HOME="$tmp" python3 configure.py apply
 cmp "$tmp/.local/bin/julia" ~/.local/bin/julia
 cmp "$tmp/update-julia.sh" ~/update-julia.sh
-~/.local/bin/julia --project=. --startup-file=no --heap-size-hint=512M --threads=1 -e '
-    @assert Base.JLOptions().heap_size_hint == 512*1024^2
+~/.local/bin/julia --project=. --startup-file=no --heap-size-hint=512M --threads=1 --gcthreads=1,0 -e '
+    opts = Base.JLOptions()
+    @assert opts.heap_size_hint == 512*1024^2
     @assert Threads.nthreads() == 1
+    @assert (opts.nmarkthreads, opts.nsweepthreads) == (1, 0)
     include("cpu.jl")
     @assert cpu_report(()->[1,2]).per_core == 2
     @assert cpu_report(()->throw(Base.IOError("test",Base.UV_EACCES))).per_core == :permission_denied
