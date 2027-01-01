@@ -198,6 +198,11 @@ def check_zig_shim() -> None:
         report("OK", "Zig daemon probe", f"built at {probe}")
     else:
         report("OK", "Zig daemon probe", "not built (optional: bash zig/build_daemon_probe.sh)")
+    mem_so = Path.home() / ".local" / "lib" / "libtermux_mem.so"
+    if mem_so.is_file():
+        report("OK", "Zig mem probe", f"built at {mem_so}")
+    else:
+        report("OK", "Zig mem probe", "not built (optional: bash zig/build_mem_probe.sh)")
 
 
 def check_live_julia() -> None:

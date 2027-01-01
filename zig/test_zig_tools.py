@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ZIG_DIR = ROOT / "zig"
 JULIA = Path.home() / ".local" / "bin" / "julia"
 PROBE_BIN = Path.home() / ".local" / "bin" / "julia-daemon-probe"
+MEM_SO = Path.home() / ".local" / "lib" / "libtermux_mem.so"
 
 
 def _find_zig() -> str | None:
@@ -186,6 +187,27 @@ class ZigToolsTests(unittest.TestCase):
                 stop.set()
                 srv.close()
                 t.join(timeout=2.0)
+
+    def test_mem_probe_mallinfo2_and_smart_trim(self) -> None:
+        src = ZIG_DIR / "mem_probe.zig"
+        if not MEM_SO.is_file() or MEM_SO.stat().st_mtime < src.stat().st_mtime:
+            subprocess.run(["bash", str(ZIG_DIR / "build_mem_probe.sh"), str(MEM_SO)], check=True)
+        code = (
+            f'using Libdl; h = dlopen("{MEM_SO}"); '
+            'rss = Ref{Int64}(0); ar = Ref{UInt64}(0); uo = Ref{UInt64}(0); fo = Ref{UInt64}(0); kc = Ref{UInt64}(0); '
+            'rc = ccall(dlsym(h, :termux_mem_stats), Int32, (Ptr{Int64}, Ptr{UInt64}, Ptr{UInt64}, Ptr{UInt64}, Ptr{UInt64}), rss, ar, uo, fo, kc); '
+            '@assert rc == 0 && rss[] > 0 && ar[] > 0; '
+            'b = Ref{UInt64}(0); a = Ref{UInt64}(0); '
+            'r0 = ccall(dlsym(h, :termux_trim_if_fragmented), Int32, (UInt64, Ptr{UInt64}, Ptr{UInt64}), UInt64(10)^12, b, a); '
+            '@assert r0 == 0 && b[] == a[]; '
+            'r1 = ccall(dlsym(h, :termux_trim_if_fragmented), Int32, (UInt64, Ptr{UInt64}, Ptr{UInt64}), UInt64(0), b, a); '
+            '@assert r1 == 1; dlclose(h); println("ok")'
+        )
+        proc = subprocess.run(
+            [str(JULIA), "--startup-file=no", "--compile=min", "-e", code],
+            capture_output=True, text=True, timeout=60, check=True,
+        )
+        self.assertEqual(proc.stdout.strip(), "ok")
 
     @unittest.skipUnless(os.environ.get("JULIA_RUN_TRIM_TEST") == "1", "set JULIA_RUN_TRIM_TEST=1 to run AOT trim demo")
     def test_trim_safe_aot_demo(self) -> None:
