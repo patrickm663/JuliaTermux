@@ -49,6 +49,12 @@ if [[ "$VERIFY" -eq 1 ]]; then
   python3 -B -m unittest -v scripts/test_new_project.py > logs/test-new-project.log 2>&1
   tail -n 5 logs/test-new-project.log
 
+  if command -v zig >/dev/null 2>&1 || [[ -x "$HOME/.zvm/bin/zig" ]]; then
+    echo "==> Running optional Zig shim tests"
+    python3 -B -m unittest discover -s shim -p 'test_*.py' -v > logs/test-shim.log 2>&1
+    tail -n 5 logs/test-shim.log
+  fi
+
   if [[ "$HAS_AGENTS" -eq 1 ]]; then
     echo "==> Verifying ~/.agents patch round-trip"
     python3 -B scripts/apply_agent_skills.py verify

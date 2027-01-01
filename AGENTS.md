@@ -55,5 +55,6 @@ termux-wake-lock && trap 'termux-wake-unlock' EXIT
 | Health check & one-shot setup | `scripts/doctor.py`, `scripts/apply_all.sh` |
 | Offline-first project scaffolder | `scripts/new_project.py`, `scripts/test_new_project.py` |
 | Android CPU & `LuxLib` workaround | `luxlib/` (`cpu.jl`, `apply_luxlib.py`, `test_luxlib.py`, `check_upstream.jl`, `check_cpu.jl`) |
+| Optional Zig glibc `uv_cpu_info` shim | `shim/` (`uv_cpu_info.zig`, `build.sh`, `test_shim.py`) |
 | Benchmarks & saved CSVs | `benchmarks/`, `results/` |
 | Optional shell-only warm worker | `scripts/jwarm`, `scripts/worker.jl`, `scripts/check_worker.py`, `benchmarks/.jwarm.jl` |

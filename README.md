@@ -168,9 +168,19 @@ python3 -B scripts/check_worker.py
 ## Troubleshooting
 
 - **`julia: command not found`** — make sure `export PATH="$HOME/.local/bin:$PATH"` is in `~/.bashrc` or `~/.zshrc` and restart your shell.
-- **`IOError: uv_cpu_info: permission denied (EACCES)`** — use [luxlib/cpu.jl](luxlib/cpu.jl) for your own code, or patch `LuxLib` with `luxlib/apply_luxlib.py --versioned`.
+- **`IOError: uv_cpu_info: permission denied (EACCES)`** — use [luxlib/cpu.jl](luxlib/cpu.jl) for your own code, patch `LuxLib` with `luxlib/apply_luxlib.py --versioned`, or enable the optional Zig glibc shim below (`JULIA_TERMUX_CPUINFO_SHIM=1`).
 - **Precompilation gets killed (OOM / `SIGKILL`)** — avoid meta-packages like full `DifferentialEquations.jl` (prefer modular sub-packages such as `OrdinaryDiffEqTsit5`), keep `JULIA_NUM_PRECOMPILE_TASKS=1`, and check available memory with `python3 -B scripts/doctor.py --check-depot`.
 - **Want to go back to unmodified defaults?** — run `python3 -B launcher/configure.py undo` (keeps Julia installed).
+
+## Optional Zig glibc `uv_cpu_info` shim
+
+If you have `zig` installed, [shim/](shim/) compiles a tiny `aarch64-linux-gnu` glibc preload library that intercepts only `EACCES` on read-only opens of `/proc/stat` via a `pipe2` fallback (zero-counter CPU lines), letting `libuv` run its own native `/proc/cpuinfo` and `cpufreq` parsing while keeping `cpu_times` at zero. It stays **off by default** (`LD_PRELOAD` remains unset) and works alongside `luxlib/`:
+
+```sh
+bash shim/build.sh
+JULIA_TERMUX_CPUINFO_SHIM=1 julia -e 'println(Sys.cpu_info()[1])'
+python3 -B -m unittest discover -s shim -p 'test_*.py' -v
+```
 
 ## Repository layout
 
@@ -181,6 +191,7 @@ JuliaTermux/
 ├── README.md                  # User guide & benchmark summary
 ├── launcher/                  # update-julia.sh, defaults.sh, configure.py, check.sh, verify.sh
 ├── luxlib/                    # apply_luxlib.py, test_luxlib.py, cpu.jl, upstream watch helpers
+├── shim/                      # Optional Zig glibc uv_cpu_info shim & ccall test
 ├── patches/
 │   ├── LuxLib-1.16.0/         # Historical LuxLib diffs
 │   └── agent-skills/          # Canonical patches for ~/.agents (patrickm663/agent-skills)

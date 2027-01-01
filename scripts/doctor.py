@@ -178,6 +178,14 @@ def check_shared_daemon() -> None:
         report("WARN", "shared MCP daemon", f"{len(socks)} socket(s) present, status check failed")
 
 
+def check_zig_shim() -> None:
+    so = Path.home() / ".local" / "lib" / "libtermux_uv_cpuinfo.so"
+    if so.is_file():
+        report("OK", "Zig uv_cpu_info shim", f"built at {so} (opt-in: JULIA_TERMUX_CPUINFO_SHIM=1)")
+    else:
+        report("OK", "Zig uv_cpu_info shim", "not built (optional: bash shim/build.sh)")
+
+
 def check_live_julia() -> None:
     procs: list[tuple[str, float, str]] = []
     for entry in sorted(Path("/proc").iterdir()):
@@ -339,6 +347,7 @@ def main() -> int:
     check_depot(measure_size=args.check_depot)
     check_system_and_locks(fix_stale_locks=args.fix_stale_locks)
     check_shared_daemon()
+    check_zig_shim()
     check_live_julia()
     if args.probe_julia:
         probe_julia()
