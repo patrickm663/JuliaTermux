@@ -1,3 +1,0 @@
-loader,rows,cols,file_mib,median_ms,alloc_mib,max_abs_diff
-zig_fast_csv,100000,8,14.456,154.997,6.109,0.0e+00
-julia_split_parse,100000,8,14.456,425.057,110.175,0.0e+00
