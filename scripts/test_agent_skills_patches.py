@@ -1,0 +1,252 @@
+"""Tests for the JuliaTermux patches applied to ~/.agents."""
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+AGENTS = Path.home() / ".agents"
+MCP_PATH = AGENTS / "julia-sciml" / "scripts" / "julia_mcp_server.py"
+RUNNER_PATH = AGENTS / "skills" / "sciml-termux-workbench" / "scripts" / "julia-sciml-run.sh"
+JULIA_BIN = Path.home() / ".local" / "bin" / "julia"
+
+
+def _load_mcp():
+    spec = importlib.util.spec_from_file_location("julia_mcp_server_test", MCP_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class DummySession:
+    def __init__(self, env_dir: str, last_used: float, *, busy: bool = False, alive: bool = True):
+        self.env_dir = env_dir
+        self.last_used = last_used
+        self._busy = busy
+        self._alive = alive
+        self.killed = False
+        self.is_temp = False
+        self.julia_cmd = None
+
+    def is_alive(self) -> bool:
+        return self._alive and not self.killed
+
+    def is_busy(self) -> bool:
+        return self._busy
+
+    def rss_mib(self) -> float | None:
+        return 123.4
+
+    async def kill(self) -> None:
+        self.killed = True
+        self._alive = False
+
+
+class ConfigAndEvictionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mcp = _load_mcp()
+
+    def test_runtime_config_defaults_and_overrides(self) -> None:
+        termux = self.mcp.resolve_runtime_config(env={}, is_termux=True)
+        self.assertEqual(termux["default_timeout"], 180.0)
+        self.assertEqual(termux["max_sessions"], 2)
+        self.assertEqual(termux["idle_ttl"], 900.0)
+        self.assertEqual(termux["sigint_grace"], 3.0)
+        self.assertEqual(termux["opt_level"], "1")
+
+        arch = self.mcp.resolve_runtime_config(env={}, is_termux=False)
+        self.assertEqual(arch["default_timeout"], 60.0)
+        self.assertEqual(arch["max_sessions"], 0)
+        self.assertEqual(arch["idle_ttl"], 0.0)
+        self.assertEqual(arch["sigint_grace"], 3.0)
+        self.assertIsNone(arch["opt_level"])
+
+        over = self.mcp.resolve_runtime_config(
+            env={
+                "JULIA_MCP_DEFAULT_TIMEOUT": "0",
+                "JULIA_MCP_MAX_SESSIONS": "0",
+                "JULIA_MCP_IDLE_TTL": "120",
+                "JULIA_MCP_SIGINT_GRACE": "5",
+                "JULIA_MCP_OPT_LEVEL": "",
+            },
+            is_termux=True,
+        )
+        self.assertIsNone(over["default_timeout"])
+        self.assertEqual(over["max_sessions"], 0)
+        self.assertEqual(over["idle_ttl"], 120.0)
+        self.assertEqual(over["sigint_grace"], 5.0)
+        self.assertIsNone(over["opt_level"])
+
+        opt_off = self.mcp.resolve_runtime_config(
+            env={"JULIA_MCP_OPT_LEVEL": "off"}, is_termux=True
+        )
+        self.assertIsNone(opt_off["opt_level"])
+        opt_flag = self.mcp.resolve_runtime_config(
+            env={"JULIA_MCP_OPT_LEVEL": "-O2"}, is_termux=False
+        )
+        self.assertEqual(opt_flag["opt_level"], "2")
+
+        with self.assertRaises(ValueError):
+            self.mcp.resolve_runtime_config(
+                env={"JULIA_MCP_OPT_LEVEL": "9"}, is_termux=True
+            )
+
+    def test_lru_eviction_skips_busy_sessions(self) -> None:
+        async def run() -> None:
+            mgr = self.mcp.SessionManager(max_sessions=2, idle_ttl=0.0, is_termux=True)
+            now = time.monotonic()
+            busy_old = DummySession("/busy", now - 300, busy=True)
+            idle_mid = DummySession("/idle", now - 100, busy=False)
+            mgr._sessions = {"/busy": busy_old, "/idle": idle_mid}
+
+            evicted = await mgr._evict_lru_if_needed("/new")
+            self.assertEqual(evicted, ["/idle"])
+            self.assertFalse(busy_old.killed)
+            self.assertTrue(idle_mid.killed)
+            self.assertEqual(list(mgr._sessions.keys()), ["/busy"])
+
+        asyncio.run(run())
+
+    def test_idle_ttl_reaper(self) -> None:
+        async def run() -> None:
+            mgr = self.mcp.SessionManager(max_sessions=0, idle_ttl=60.0, is_termux=True)
+            now = time.monotonic()
+            stale_idle = DummySession("/stale", now - 120, busy=False)
+            stale_busy = DummySession("/busy", now - 120, busy=True)
+            fresh = DummySession("/fresh", now - 10, busy=False)
+            dead = DummySession("/dead", now - 1, alive=False)
+            mgr._sessions = {
+                "/stale": stale_idle,
+                "/busy": stale_busy,
+                "/fresh": fresh,
+                "/dead": dead,
+            }
+
+            evicted = await mgr.reap_idle()
+            self.assertEqual(set(evicted), {"/stale", "/dead"})
+            self.assertTrue(stale_idle.killed)
+            self.assertFalse(stale_busy.killed)
+            self.assertFalse(fresh.killed)
+            self.assertEqual(set(mgr._sessions.keys()), {"/busy", "/fresh"})
+
+        asyncio.run(run())
+
+
+class LiveJuliaIntegrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mcp = _load_mcp()
+
+    def test_runner_exports_thread_defaults(self) -> None:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("OPENBLAS_NUM_THREADS", "JULIA_IMAGE_THREADS")
+        }
+        proc = subprocess.run(
+            [
+                "bash",
+                str(RUNNER_PATH),
+                "--wake-lock",
+                "--eval",
+                'println(ENV["OPENBLAS_NUM_THREADS"], ",", ENV["JULIA_IMAGE_THREADS"])',
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        )
+        self.assertEqual(proc.stdout.strip(), "1,1")
+        self.assertIn("blas_threads=1", proc.stderr)
+        self.assertIn("image_threads=1", proc.stderr)
+
+    def test_mcp_live_opt_env_sigint_rss_and_sigkill(self) -> None:
+        has_wake = bool(shutil.which("termux-wake-lock") and shutil.which("termux-wake-unlock"))
+        if has_wake:
+            subprocess.run(["termux-wake-lock"], check=False, timeout=5)
+        try:
+            async def run() -> None:
+                old_openblas = os.environ.pop("OPENBLAS_NUM_THREADS", None)
+                old_image = os.environ.pop("JULIA_IMAGE_THREADS", None)
+                mgr = self.mcp.SessionManager(
+                    julia_args=("--threads=1", "--startup-file=no"),
+                    max_sessions=2,
+                    idle_ttl=900.0,
+                    sigint_grace=5.0,
+                    opt_level="1",
+                    is_termux=True,
+                )
+                try:
+                    with tempfile.TemporaryDirectory() as tmp:
+                        session = await mgr.get_or_create(tmp, julia_cmd=str(JULIA_BIN))
+                        info = await session.execute(
+                            'println(getpid(), ",", Base.JLOptions().opt_level, ",", '
+                            'get(ENV, "OPENBLAS_NUM_THREADS", ""), ",", '
+                            'get(ENV, "JULIA_IMAGE_THREADS", ""))',
+                            timeout=60.0,
+                        )
+                        pid_s, opt_s, blas_s, img_s = info.strip().split(",")
+                        self.assertEqual(opt_s, "1")
+                        self.assertEqual(blas_s, "1")
+                        self.assertEqual(img_s, "1")
+
+                        listing = await self.mcp.call_julia_list_sessions(mgr)
+                        self.assertIn("rss=", listing)
+                        self.assertIn("idle=", listing)
+                        listed = mgr.list_sessions()
+                        self.assertEqual(len(listed), 1)
+                        self.assertGreater(listed[0]["rss_mib"], 0.0)
+                        self.assertGreaterEqual(listed[0]["idle_s"], 0.0)
+
+                        # SIGINT soft timeout preserves the warm Julia process.
+                        interrupted = await session.execute("sleep(30)", timeout=1.5)
+                        self.assertIn("SIGINT", interrupted)
+                        self.assertIn("warm session preserved", interrupted)
+                        self.assertTrue(session.is_alive())
+                        after = await session.execute(
+                            'println(getpid(), ",", 1 + 1)', timeout=30.0
+                        )
+                        self.assertEqual(after.strip(), f"{pid_s},2")
+
+                        # SIGKILL reports probable Android LMK / OOM kill.
+                        assert session.process is not None
+                        async def kill_soon() -> None:
+                            await asyncio.sleep(0.5)
+                            os.kill(session.process.pid, signal.SIGKILL)
+
+                        killer = asyncio.create_task(kill_soon())
+                        with self.assertRaises(RuntimeError) as ctx:
+                            await session.execute("sleep(30)", timeout=15.0)
+                        await killer
+                        msg = str(ctx.exception)
+                        self.assertIn("SIGKILL", msg)
+                        self.assertIn("returncode=-9", msg)
+                        self.assertIn("OOM", msg)
+                finally:
+                    await mgr.shutdown()
+                    if old_openblas is not None:
+                        os.environ["OPENBLAS_NUM_THREADS"] = old_openblas
+                    if old_image is not None:
+                        os.environ["JULIA_IMAGE_THREADS"] = old_image
+
+            asyncio.run(run())
+        finally:
+            if has_wake:
+                subprocess.run(["termux-wake-unlock"], check=False, timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

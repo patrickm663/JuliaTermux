@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Health check for Termux Julia defaults, ~/.agents patches, LuxLib, and runtime state."""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+ROOT = Path(__file__).resolve().parents[1]
+AGENTS = Path.home() / ".agents"
+PATCHES_ROOT = ROOT / "patches" / "agent-skills"
+WRAPPER = Path.home() / ".local" / "bin" / "julia"
+HOME_UPDATER = Path.home() / "update-julia.sh"
+REPO_UPDATER = ROOT / "update-julia.sh"
+DEFAULTS_FILE = ROOT / "defaults.sh"
+
+FAILS = 0
+WARNS = 0
+
+
+def report(level: str, label: str, detail: str = "") -> None:
+    global FAILS, WARNS
+    if level == "FAIL":
+        FAILS += 1
+    elif level == "WARN":
+        WARNS += 1
+    suffix = f" — {detail}" if detail else ""
+    print(f"[{level}] {label}{suffix}")
+
+
+def check_launcher() -> None:
+    if not WRAPPER.is_file() or not os.access(WRAPPER, os.X_OK):
+        report("FAIL", "julia wrapper", f"missing or not executable: {WRAPPER}")
+        return
+    defaults = DEFAULTS_FILE.read_text(encoding="utf-8")
+    wrapper_text = WRAPPER.read_text(encoding="utf-8")
+    if defaults in wrapper_text:
+        report("OK", "julia wrapper defaults", str(WRAPPER))
+    else:
+        report("FAIL", "julia wrapper defaults", "does not match defaults.sh (run configure.py apply)")
+
+    if not HOME_UPDATER.is_file():
+        report("WARN", "home update-julia.sh", f"not found at {HOME_UPDATER}")
+    elif HOME_UPDATER.read_bytes() == REPO_UPDATER.read_bytes():
+        report("OK", "update-julia.sh sync", "repo matches ~/update-julia.sh")
+    else:
+        report("WARN", "update-julia.sh sync", "differs from ~/update-julia.sh")
+
+
+def check_agent_patches() -> None:
+    patches = sorted(PATCHES_ROOT.glob("*.patch"))
+    if not patches:
+        report("FAIL", "agent-skills patches", f"none found in {PATCHES_ROOT}")
+        return
+    if not (AGENTS / ".git").exists():
+        report("WARN", "agent-skills repo", f"not found at {AGENTS}")
+        return
+    for patch in patches:
+        rev = subprocess.run(
+            ["git", "-C", str(AGENTS), "apply", "--reverse", "--check", str(patch)],
+            capture_output=True, text=True, check=False,
+        )
+        if rev.returncode == 0:
+            report("OK", f"patch {patch.name}", "applied in ~/.agents")
+        else:
+            fwd = subprocess.run(
+                ["git", "-C", str(AGENTS), "apply", "--check", str(patch)],
+                capture_output=True, text=True, check=False,
+            )
+            if fwd.returncode == 0:
+                report("FAIL", f"patch {patch.name}", "not applied (run scripts/apply_agent_skills.py apply)")
+            else:
+                report("FAIL", f"patch {patch.name}", "conflict against ~/.agents")
+
+
+def check_luxlib() -> None:
+    dev_dir = Path.home() / ".julia" / "dev"
+    copies = sorted(dev_dir.glob("LuxLib*")) if dev_dir.is_dir() else []
+    if not copies:
+        report("WARN", "LuxLib dev copy", f"none under {dev_dir}")
+        return
+    call_re = re.compile(r"\bSys\s*\.\s*cpu_info\s*\(")
+    guarded_re = re.compile(r"const\s+CPU_MODEL\s*=\s*try\b.*?catch\b.*?\"unknown\".*?end", re.DOTALL)
+    for copy in copies:
+        src_dir = copy / "src"
+        if not src_dir.is_dir():
+            report("WARN", f"LuxLib {copy.name}", "missing src/")
+            continue
+        unguarded = []
+        for jl in src_dir.rglob("*.jl"):
+            text = jl.read_text(encoding="utf-8", errors="replace")
+            if call_re.search(text) and not guarded_re.search(text):
+                unguarded.append(str(jl.relative_to(copy)))
+        if unguarded:
+            report("FAIL", f"LuxLib {copy.name}", f"unguarded Sys.cpu_info in {', '.join(unguarded)}")
+        else:
+            report("OK", f"LuxLib {copy.name}", "CPU fallback guarded or absent")
+
+
+def _read_meminfo_mib() -> dict[str, float]:
+    out: dict[str, float] = {}
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].endswith(":"):
+                out[parts[0][:-1]] = int(parts[1]) / 1024.0
+    except OSError:
+        pass
+    return out
+
+
+def check_system_and_locks(fix_stale_locks: bool) -> None:
+    mem = _read_meminfo_mib()
+    if mem:
+        avail = mem.get("MemAvailable", 0.0)
+        total = mem.get("MemTotal", 0.0)
+        swap_free = mem.get("SwapFree", 0.0)
+        swap_total = mem.get("SwapTotal", 0.0)
+        level = "OK" if avail >= 1024.0 else "WARN"
+        report(
+            level,
+            "memory",
+            f"MemAvailable {avail:.0f}/{total:.0f} MiB, SwapFree {swap_free:.0f}/{swap_total:.0f} MiB",
+        )
+    try:
+        status = Path("/proc/self/status").read_text(encoding="utf-8")
+        m = re.search(r"^Cpus_allowed_list:\s*(\S+)", status, re.MULTILINE)
+        mask = m.group(1) if m else "unknown"
+        report("OK", "CPU affinity", f"Cpus_allowed_list={mask}")
+    except OSError:
+        report("WARN", "CPU affinity", "unreadable /proc/self/status")
+
+    lock_dir = Path(os.environ.get("TMPDIR") or tempfile.gettempdir()) / "termux-wake-lock.pids"
+    if not lock_dir.is_dir():
+        report("OK", "wake-lock pids", "none")
+        return
+    live = 0
+    stale: list[Path] = []
+    for entry in sorted(lock_dir.iterdir()):
+        if entry.name.isdecimal() and Path("/proc", entry.name).exists():
+            live += 1
+        else:
+            stale.append(entry)
+    if stale and fix_stale_locks:
+        for entry in stale:
+            entry.unlink(missing_ok=True)
+        report("OK", "wake-lock pids", f"live={live}, cleaned {len(stale)} stale entry(ies)")
+    elif stale:
+        report("WARN", "wake-lock pids", f"live={live}, stale={len(stale)} (use --fix-stale-locks)")
+    else:
+        report("OK", "wake-lock pids", f"live={live}, stale=0")
+
+
+def check_live_julia() -> None:
+    procs: list[tuple[str, float, str]] = []
+    for entry in sorted(Path("/proc").iterdir()):
+        if not entry.name.isdecimal():
+            continue
+        try:
+            cmd_raw = (entry / "cmdline").read_bytes()
+            if not cmd_raw:
+                continue
+            args = [a.decode("utf-8", errors="replace") for a in cmd_raw.split(b"\x00") if a]
+            exe_name = Path(args[0]).name
+            if exe_name != "julia":
+                continue
+            status = (entry / "status").read_text(encoding="utf-8")
+            m = re.search(r"^VmRSS:\s*(\d+)\s*kB", status, re.MULTILINE)
+            rss_mib = int(m.group(1)) / 1024.0 if m else 0.0
+            procs.append((entry.name, rss_mib, " ".join(args[1:])))
+        except OSError:
+            continue
+    if not procs:
+        report("OK", "live julia processes", "none")
+        return
+    total_rss = sum(r for _, r, _ in procs)
+    report("OK", "live julia processes", f"count={len(procs)}, total VmRSS={total_rss:.0f} MiB")
+    for pid, rss, cmdline in procs:
+        if "worker.jl" in cmdline:
+            report("WARN", f"jwarm worker pid={pid}", f"VmRSS={rss:.0f} MiB — {cmdline[:90]}")
+        else:
+            report("OK", f"julia pid={pid}", f"VmRSS={rss:.0f} MiB — {cmdline[:90]}")
+
+
+def probe_julia() -> None:
+    if not WRAPPER.is_file():
+        report("FAIL", "julia probe", "wrapper missing")
+        return
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in (
+            "JULIA_NUM_THREADS",
+            "JULIA_NUM_PRECOMPILE_TASKS",
+            "OPENBLAS_NUM_THREADS",
+            "JULIA_IMAGE_THREADS",
+            "JULIA_HEAP_SIZE_HINT",
+        )
+    }
+    code = (
+        "using LinearAlgebra; "
+        'println(join((VERSION, Threads.nthreads(), BLAS.get_num_threads(), '
+        'get(ENV, "JULIA_IMAGE_THREADS", "unset"), '
+        'get(ENV, "JULIA_NUM_PRECOMPILE_TASKS", "unset"), '
+        'Int(Base.JLOptions().heap_size_hint ÷ (1024^2)), '
+        'Base.find_package("Revise") !== nothing), "|"))'
+    )
+    has_wake = bool(shutil.which("termux-wake-lock") and shutil.which("termux-wake-unlock"))
+    if has_wake:
+        subprocess.run(["termux-wake-lock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    try:
+        res = subprocess.run(
+            [str(WRAPPER), "--startup-file=no", "-e", code],
+            env=env, capture_output=True, text=True, timeout=60, check=False,
+        )
+    finally:
+        if has_wake:
+            subprocess.run(["termux-wake-unlock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    if res.returncode != 0:
+        report("FAIL", "julia probe", res.stderr.strip()[-200:])
+        return
+    line = res.stdout.strip().splitlines()[-1]
+    ver, threads, blas, img, pre, heap, revise = line.split("|")
+    expected = ("2", "1", "1", "1", "1500", "true")
+    actual = (threads, blas, img, pre, heap, revise)
+    detail = f"Julia={ver} threads={threads} blas={blas} img={img} precompile={pre} heap={heap}MiB revise={revise}"
+    report("OK" if actual == expected else "FAIL", "julia probe", detail)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--probe-julia", action="store_true", help="launch one cold Julia check")
+    parser.add_argument("--fix-stale-locks", action="store_true", help="remove dead wake-lock PID files")
+    args = parser.parse_args()
+
+    check_launcher()
+    check_agent_patches()
+    check_luxlib()
+    check_system_and_locks(fix_stale_locks=args.fix_stale_locks)
+    check_live_julia()
+    if args.probe_julia:
+        probe_julia()
+
+    print(f"Summary: {FAILS} fail(s), {WARNS} warning(s)")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
