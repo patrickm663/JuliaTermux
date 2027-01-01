@@ -190,7 +190,13 @@ Termux's system `clang` targets Android bionic, which conflicts with glibc Julia
 - **`zig-glibc-cc` / `zig-glibc-c++`** — compile C/C++ shared libraries for `ccall` or embed `libjulia.so.1.13` without bionic ABI clashes.
 - **`build_trim_demo.sh` (`trim_demo.jl`)** — compiles a standalone `--trim=safe` Julia 1.13.6 RK4 executable via Julia's bundled `juliac-buildscript.jl` and links it with `zig-glibc-cc` (`-Wl,--whole-archive`, `-Wl,--export-dynamic`, `-ljulia -ljulia-internal`). Verified on Termux: **2.3 MiB** archive, **1.7 MiB** executable, **`abs_err = 3.05e-16`**, median launch-to-result **115.03 ms** (runs: `104.01`, `115.03`, `271.57 ms`).
 
-For zero-TTFX numeric CSV loading without `CSV.jl`/`DataFrames.jl`, see the standalone [`FastCSV.jl`](https://github.com/patrickm663/FastCSV.jl) package (`~/research/FastCSV.jl`, built via `Pkg.build("FastCSV")`).
+For zero-TTFX numeric CSV loading without `CSV.jl`/`DataFrames.jl`, see the companion package [`patrickm663/FastCSV.jl`](https://github.com/patrickm663/FastCSV.jl) — a zero-dependency streaming Zig CSV loader (199 ms / 6.1 MiB vs 496 ms / 110.2 MiB pure Julia on a 100k×8 CSV):
+
+```julia
+using Pkg
+Pkg.add(url = "https://github.com/patrickm663/FastCSV.jl")
+Pkg.build("FastCSV")
+```
 
 ```sh
 python3 -B -m unittest discover -s zig -p 'test_*.py' -v
