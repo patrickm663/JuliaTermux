@@ -56,6 +56,6 @@ termux-wake-lock && trap 'termux-wake-unlock' EXIT
 | Offline-first project scaffolder | `scripts/new_project.py`, `scripts/test_new_project.py` |
 | Android CPU & `LuxLib` workaround | `luxlib/` (`cpu.jl`, `apply_luxlib.py`, `test_luxlib.py`, `check_upstream.jl`, `check_cpu.jl`) |
 | Optional Zig glibc `uv_cpu_info` shim | `shim/` (`uv_cpu_info.zig`, `build.sh`, `test_shim.py`) |
-| Optional Zig toolkit & `--trim=safe` CLI | `zig/` (`zig-glibc-cc`/`c++`, `juliac-termux`, `daemon_probe.zig`, `trim_demo.jl`, `trim_lib_demo.jl`, `build_trim_demo.sh`, `test_zig_tools.py`); `FastCSV.jl` moved to `patrickm663/FastCSV.jl` |
+| Optional Zig toolkit & `--trim=safe` CLI | `zig/` (`zig-glibc-cc`/`c++`, `juliac-termux`, `daemon_probe.zig`, `mem_probe.zig`, `trim_demo.jl`, `trim_lib_demo.jl`, `build_trim_demo.sh`, `test_zig_tools.py`); `FastCSV.jl` moved to `patrickm663/FastCSV.jl` |
 | Benchmarks & saved CSVs | `benchmarks/`, `results/` |
 | Optional shell-only warm worker | `scripts/jwarm`, `scripts/worker.jl`, `scripts/check_worker.py`, `benchmarks/.jwarm.jl` |
