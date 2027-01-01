@@ -20,7 +20,7 @@ changes = []
 wrapper_path = Path.home() / ".local/bin/julia"
 if not wrapper_path.is_file():
     raise SystemExit(
-        f"Julia wrapper not found at {wrapper_path}. Run ./update-julia.sh first."
+        f"Julia wrapper not found at {wrapper_path}. Run ./launcher/update-julia.sh first."
     )
 
 for name, shell in [("update-julia.sh", "bash"), (".local/bin/julia", "sh")]:

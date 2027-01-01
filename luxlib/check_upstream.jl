@@ -15,7 +15,7 @@ end
 tmp = mktempdir()
 uuid = UUID("82251201-b29d-42c6-8e01-566dec8acb11")
 patched = joinpath(tmp, "LuxLib")
-helper = joinpath(@__DIR__, "..", "apply_luxlib.py")
+helper = joinpath(@__DIR__, "apply_luxlib.py")
 mkpath("logs")
 open("logs/upstream-pkg.log", "w") do io
     Pkg.activate(tmp; io)

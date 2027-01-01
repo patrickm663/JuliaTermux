@@ -23,7 +23,7 @@ pkg install -y glibc-runner patchelf curl tar python util-linux git
 # 2. Clone this repo and install the latest stable Julia
 git clone https://github.com/patrickm663/JuliaTermux.git ~/research/JuliaTermux
 cd ~/research/JuliaTermux
-./update-julia.sh
+./launcher/update-julia.sh
 
 # 3. Add ~/.local/bin to your PATH (save this line in ~/.bashrc or ~/.zshrc)
 export PATH="$HOME/.local/bin:$PATH"
@@ -35,15 +35,15 @@ python3 -B scripts/doctor.py --probe-julia
 
 `update-julia.sh` verifies the official tarball's SHA-256 checksum, patches ELF binaries for `$PREFIX/glibc/lib`, creates the `~/.local/bin/julia` wrapper with the tuned defaults below, and checks that `Downloads` and `Pkg` work.
 
-- Check for a newer release: `./update-julia.sh --check`
-- Upgrade while keeping older versions: `./update-julia.sh --keep-old`
-- Install a specific release: `./update-julia.sh --version 1.13.6`
+- Check for a newer release: `./launcher/update-julia.sh --check`
+- Upgrade while keeping older versions: `./launcher/update-julia.sh --keep-old`
+- Install a specific release: `./launcher/update-julia.sh --version 1.13.6`
 
 *(Optional)* For iterative editing and fast package tests, install `Revise` and `ReTestItems` in your default Julia environment.
 
 ## What gets tuned (and how to override or undo)
 
-[defaults.sh](defaults.sh) adds safe, reversible defaults to `~/.local/bin/julia` and `~/update-julia.sh`:
+[launcher/defaults.sh](launcher/defaults.sh) adds safe, reversible defaults to `~/.local/bin/julia` and `~/update-julia.sh`:
 
 | Setting | Default | Why it helps on Android |
 |---|---|---|
@@ -65,9 +65,9 @@ julia --threads=8 --gcthreads=4,0 my_sweep.jl
 Apply, check, or remove the defaults block without reinstalling Julia:
 
 ```sh
-python3 -B configure.py apply   # apply or upgrade defaults
-python3 -B configure.py undo    # remove defaults completely
-bash verify.sh                  # test defaults, overrides, and cpu.jl
+python3 -B launcher/configure.py apply   # apply or upgrade defaults
+python3 -B launcher/configure.py undo    # remove defaults completely
+bash launcher/verify.sh                  # test defaults, overrides, and luxlib/cpu.jl
 ```
 
 ## Fixing `LuxLib` / `Lux.jl` on Android
@@ -75,7 +75,7 @@ bash verify.sh                  # test defaults, overrides, and cpu.jl
 If `using Lux` or `using LuxLib` fails with `IOError: uv_cpu_info: permission denied (EACCES)`, create a standalone patched copy without touching Julia's package cache:
 
 ```sh
-python3 apply_luxlib.py ~/.julia/packages/LuxLib/<slug> --versioned
+python3 luxlib/apply_luxlib.py ~/.julia/packages/LuxLib/<slug> --versioned
 ```
 
 For `1.16.0` this creates `~/.julia/dev/LuxLib-1.16.0` (omit `--versioned` for `~/.julia/dev/LuxLib`). Then develop that copy in your project before adding `Lux`:
@@ -85,7 +85,7 @@ using Pkg
 Pkg.develop(path=expanduser("~/.julia/dev/LuxLib-1.16.0"))
 ```
 
-The helper wraps only the known `Sys.cpu_info()` probe in `try ... catch "unknown"`, removes monorepo sibling `[sources]` entries, and stops safely if upstream changes shape. Run `python3 -B -m unittest -v test_luxlib` to verify compatibility cases.
+The helper wraps only the known `Sys.cpu_info()` probe in `try ... catch "unknown"`, removes monorepo sibling `[sources]` entries, and stops safely if upstream changes shape. Run `python3 -B -m unittest discover -s luxlib -p 'test_*.py' -v` to verify compatibility cases.
 
 [LuxLib upstream watch](.github/workflows/upstream-watch.yml) runs Mondays at 08:17 SAST (06:17 UTC) on Ubuntu to test the latest registered release and open or refresh a review issue if the patch is skipped or fails.
 
@@ -144,21 +144,21 @@ bash scripts/apply_all.sh --verify
 
 See [AGENTS.md](AGENTS.md) if you are an AI agent working in this repository.
 
-For standalone terminal scripting without MCP, [jwarm](jwarm) provides an optional shell-only warm worker with idle shutdown, optional `--revise`, and shared wake locks:
+For standalone terminal scripting without MCP, [scripts/jwarm](scripts/jwarm) provides an optional shell-only warm worker with idle shutdown, optional `--revise`, and shared wake locks:
 
 ```sh
-./jwarm --project benchmarks start
-./jwarm --project benchmarks -e 'println(length(DecayLab.check()))'
+./scripts/jwarm --project benchmarks start
+./scripts/jwarm --project benchmarks -e 'println(length(DecayLab.check()))'
 python3 -B scripts/check_worker.py
-./jwarm --project benchmarks stop
+./scripts/jwarm --project benchmarks stop
 ```
 
 ## Troubleshooting
 
 - **`julia: command not found`** — make sure `export PATH="$HOME/.local/bin:$PATH"` is in `~/.bashrc` or `~/.zshrc` and restart your shell.
-- **`IOError: uv_cpu_info: permission denied (EACCES)`** — use [cpu.jl](cpu.jl) for your own code, or patch `LuxLib` with `apply_luxlib.py --versioned`.
+- **`IOError: uv_cpu_info: permission denied (EACCES)`** — use [luxlib/cpu.jl](luxlib/cpu.jl) for your own code, or patch `LuxLib` with `luxlib/apply_luxlib.py --versioned`.
 - **Precompilation gets killed (OOM / `SIGKILL`)** — avoid meta-packages like full `DifferentialEquations.jl` (prefer modular sub-packages such as `OrdinaryDiffEqTsit5`), keep `JULIA_NUM_PRECOMPILE_TASKS=1`, and check available memory with `python3 -B scripts/doctor.py --check-depot`.
-- **Want to go back to unmodified defaults?** — run `python3 -B configure.py undo` (keeps Julia installed).
+- **Want to go back to unmodified defaults?** — run `python3 -B launcher/configure.py undo` (keeps Julia installed).
 
 ## Repository layout
 
@@ -166,24 +166,13 @@ python3 -B scripts/check_worker.py
 JuliaTermux/
 ├── AGENTS.md                  # Instructions for coding agents editing this repo
 ├── LICENSE                    # MIT License
-├── update-julia.sh            # Official Julia installer & updater (glibc + patchelf)
-├── defaults.sh                # Canonical launcher defaults block
-├── configure.py               # Apply/undo defaults on ~/.local/bin/julia & ~/update-julia.sh
-├── check.sh / verify.sh       # Host launcher default, override & CPU probe checks
-├── cpu.jl                     # Safe Android /proc/stat UV_EACCES CPU metadata helper
-├── apply_luxlib.py            # Standalone LuxLib SELinux workaround patcher
-├── test_luxlib.py             # Unit tests for apply_luxlib.py
-├── jwarm                      # Optional shell-only Unix-socket warm Julia worker
+├── README.md                  # User guide & benchmark summary
+├── launcher/                  # update-julia.sh, defaults.sh, configure.py, check.sh, verify.sh
+├── luxlib/                    # apply_luxlib.py, test_luxlib.py, cpu.jl, upstream watch helpers
 ├── patches/
 │   ├── LuxLib-1.16.0/         # Historical LuxLib diffs
 │   └── agent-skills/          # Canonical patches for ~/.agents (patrickm663/agent-skills)
-├── scripts/
-│   ├── apply_all.sh           # Apply defaults (+ ~/.agents if present) & verify
-│   ├── apply_agent_skills.py  # status | apply | undo | verify for ~/.agents patches
-│   ├── test_agent_skills_patches.py
-│   ├── doctor.py              # Health check for launcher, patches, LuxLib, RAM, depot
-│   ├── worker.jl / check_worker.py
-│   └── check_upstream.jl / check_cpu.jl
+├── scripts/                   # apply_all.sh, apply_agent_skills.py, doctor.py, jwarm & tests
 ├── benchmarks/                # Synthetic SciML ODE + ForwardDiff, PrecompileTools & GC suite
 └── results/                   # Measured CSV outputs referenced above
 ```

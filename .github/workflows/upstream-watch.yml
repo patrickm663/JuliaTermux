@@ -31,7 +31,7 @@ jobs:
         with:
           version: '1'
       - name: Test patcher compatibility cases
-        run: python3 -B -m unittest -v test_luxlib
+        run: python3 -B -m unittest discover -s luxlib -p 'test_*.py' -v
       - name: Fetch registered LuxLib versions
         run: |
           mkdir -p logs
@@ -43,7 +43,7 @@ jobs:
           JULIA_NUM_PRECOMPILE_TASKS: '2'
           JULIA_LOAD_PATH: '@:@stdlib'
         run: |
-          julia --startup-file=no scripts/check_upstream.jl logs/Versions.toml >logs/probe.log 2>&1 || {
+          julia --startup-file=no luxlib/check_upstream.jl logs/Versions.toml >logs/probe.log 2>&1 || {
             tail -n 30 logs/upstream-pkg.log 2>/dev/null || true
             tail -n 40 logs/probe.log
             exit 1

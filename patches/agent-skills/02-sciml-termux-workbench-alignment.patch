@@ -1,5 +1,5 @@
 diff --git a/skills/sciml-termux-workbench/SKILL.md b/skills/sciml-termux-workbench/SKILL.md
-index e787341..013d812 100644
+index e787341..96b07ff 100644
 --- a/skills/sciml-termux-workbench/SKILL.md
 +++ b/skills/sciml-termux-workbench/SKILL.md
 @@ -23,17 +23,18 @@ Run Julia Scientific Machine Learning workflows cleanly on Termux (`aarch64`, ~7
@@ -12,7 +12,7 @@ index e787341..013d812 100644
     - Upstream `LuxLib/src/traits.jl` calls `Sys.cpu_info()` at module load time, which throws `IOError: uv_cpu_info: permission denied (EACCES)` under Android SELinux.
 -   - A patched standalone dev copy is maintained at `~/.julia/dev/LuxLib` (with `Sys.cpu_info()` wrapped in `try ... catch; "unknown"; end` and the upstream monorepo `[sources]` block removed).
 -   - If a project requires `Lux`, run `Pkg.offline(true)` then `Pkg.develop(path=expanduser("~/.julia/dev/LuxLib"))` **before** `Pkg.add("Lux")` to reuse cached precompiles.
-+   - Use `python3 ~/research/JuliaTermux/apply_luxlib.py <cached-luxlib-dir> --versioned` to create standalone patched copies at `~/.julia/dev/LuxLib-<version>` (with `Sys.cpu_info()` wrapped in `try ... catch; "unknown"; end` and the upstream monorepo `[sources]` block removed), alongside the legacy `~/.julia/dev/LuxLib` path.
++   - Use `python3 ~/research/JuliaTermux/luxlib/apply_luxlib.py <cached-luxlib-dir> --versioned` to create standalone patched copies at `~/.julia/dev/LuxLib-<version>` (with `Sys.cpu_info()` wrapped in `try ... catch; "unknown"; end` and the upstream monorepo `[sources]` block removed), alongside the legacy `~/.julia/dev/LuxLib` path.
 +   - If a project requires `Lux`, run `Pkg.offline(true)` then `Pkg.develop(path=expanduser("~/.julia/dev/LuxLib-<version>"))` (or `~/.julia/dev/LuxLib` for existing projects) **before** `Pkg.add("Lux")` to reuse cached precompiles.
     - For compact UDEs (`< ~100` params), prefer a pure-Julia `ComponentArray` MLP (`W2 * tanh.(W1 * x .+ b1) .+ b2`) to skip `LuxLib` overhead entirely and keep `ForwardDiff` fast.
     - For pooled multi-trajectory `Lux.jl` UDEs (~200–350 shared params) without `Zygote`, use a vectorized fixed-step RK4 unroll differentiated with `ForwardDiff` and verify trajectory agreement against adaptive `OrdinaryDiffEqTsit5` (`< 1e-4`).

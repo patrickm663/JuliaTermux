@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
-cli = root / "jwarm"
+cli = root / "scripts" / "jwarm"
 
 
 def call(*args, cwd=None, expected=0):

@@ -23,7 +23,7 @@ if [[ -d "$HOME/.agents/.git" ]]; then
 fi
 
 echo "==> Applying host launcher defaults"
-python3 -B configure.py apply
+python3 -B launcher/configure.py apply
 
 if [[ "$HAS_AGENTS" -eq 1 ]]; then
   echo "==> Applying ~/.agents patches"
@@ -37,12 +37,12 @@ python3 -B scripts/doctor.py
 
 if [[ "$VERIFY" -eq 1 ]]; then
   mkdir -p logs
-  echo "==> Verifying host launcher (verify.sh)"
-  bash verify.sh > logs/verify-all.log 2>&1
+  echo "==> Verifying host launcher (launcher/verify.sh)"
+  bash launcher/verify.sh > logs/verify-all.log 2>&1
   tail -n 10 logs/verify-all.log
 
   echo "==> Running LuxLib patcher tests"
-  python3 -B -m unittest -v test_luxlib > logs/test-luxlib.log 2>&1
+  python3 -B -m unittest discover -s luxlib -p 'test_*.py' -v > logs/test-luxlib.log 2>&1
   tail -n 5 logs/test-luxlib.log
 
   if [[ "$HAS_AGENTS" -eq 1 ]]; then

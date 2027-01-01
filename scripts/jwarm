@@ -13,7 +13,7 @@ import tempfile
 import time
 from pathlib import Path
 
-worker = Path(__file__).resolve().parent / "scripts/worker.jl"
+worker = Path(__file__).resolve().parent / "worker.jl"
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--project", type=Path, default=Path.cwd())
 parser.add_argument("--idle", type=int, default=600, help="idle seconds after startup or a job")

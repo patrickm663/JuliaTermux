@@ -1,11 +1,13 @@
 """Synthetic compatibility cases plus an optional local reference check."""
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from apply_luxlib import prepare, UUID, EXPR
 
 CACHE = Path.home()/".julia/packages/LuxLib/vmPln"

@@ -18,8 +18,8 @@ AGENTS = Path.home() / ".agents"
 PATCHES_ROOT = ROOT / "patches" / "agent-skills"
 WRAPPER = Path.home() / ".local" / "bin" / "julia"
 HOME_UPDATER = Path.home() / "update-julia.sh"
-REPO_UPDATER = ROOT / "update-julia.sh"
-DEFAULTS_FILE = ROOT / "defaults.sh"
+REPO_UPDATER = ROOT / "launcher" / "update-julia.sh"
+DEFAULTS_FILE = ROOT / "launcher" / "defaults.sh"
 
 FAILS = 0
 WARNS = 0
@@ -44,7 +44,7 @@ def check_launcher() -> None:
     if defaults in wrapper_text:
         report("OK", "julia wrapper defaults", str(WRAPPER))
     else:
-        report("FAIL", "julia wrapper defaults", "does not match defaults.sh (run configure.py apply)")
+        report("FAIL", "julia wrapper defaults", "does not match launcher/defaults.sh (run launcher/configure.py apply)")
 
     if not HOME_UPDATER.is_file():
         report("WARN", "home update-julia.sh", f"not found at {HOME_UPDATER}")
