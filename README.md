@@ -1,117 +1,193 @@
 # JuliaTermux
 
-Termux (`aarch64` Android, Julia 1.13.6) source of truth for agentic Julia and SciML workflows. This repository holds the host launcher defaults, `LuxLib` Android compatibility tooling, canonical patches applied outward to `~/.agents` (`patrickm663/agent-skills`), cold-start and affinity benchmarks, and verification scripts.
+Run **official, unmodified Julia** on Android Termux without `proot` — with fast cold starts, mobile-safe memory and GC defaults, Android SELinux workarounds, and optional tooling for coding agents.
 
-Cross-platform agent harness code stays in `~/.agents` (`patrickm663/agent-skills`), shared with the Arch Linux laptop. All Termux-specific patches applied to `~/.agents` are gated behind environment variables or Termux detection so desktop behaviour remains neutral.
+## Why this exists
 
-## Quick start
+Out of the box, official `aarch64-linux-gnu` Julia binaries run into a few Android-specific snags on Termux:
 
-```sh
-bash scripts/apply_all.sh --verify
-python3 -B scripts/doctor.py --probe-julia --check-depot
-```
+- **Wrong dynamic linker & preload libraries:** Android uses bionic libc, so Julia needs Termux's glibc loader (`patchelf`) and must unset `LD_PRELOAD`/`LD_LIBRARY_PATH` to avoid crashes.
+- **Missing TLS certificates:** `/etc/ssl/certs` does not exist on Termux, breaking `Pkg` and `Downloads.jl` unless `JULIA_SSL_CA_ROOTS_PATH` points to `$PREFIX/etc/tls/cert.pem`.
+- **Memory & scheduler pressure:** Letting Julia spawn 8 worker threads, 8 OpenBLAS threads, parallel LLVM precompile workers, and uncapped glibc arenas invites big.LITTLE contention and silent Android Low Memory Killer (LMK) kills.
+- **SELinux `/proc/stat` restrictions:** Packages like `LuxLib` call `Sys.cpu_info()` at load time and fail with `IOError: uv_cpu_info: permission denied (EACCES)`.
 
-`scripts/apply_all.sh` applies the host launcher defaults and `~/.agents` patches, runs `scripts/doctor.py`, and (with `--verify`) runs `verify.sh`, the byte-for-byte patch round-trip verifier, `test_luxlib`, and `scripts/test_agent_skills_patches.py`.
+This repository automates the fixes cleanly while keeping Julia itself completely stock.
 
-## Host launcher and installer
-
-- [update-julia.sh](update-julia.sh) installs or updates official Julia `aarch64-linux-gnu` builds on Termux (glibc + `patchelf`). Run `./update-julia.sh --check` or `./update-julia.sh --keep-old`. [configure.py](configure.py) keeps the defaults block synced across both `~/update-julia.sh` and `~/.local/bin/julia`.
-- [defaults.sh](defaults.sh) sets conservative Termux defaults while preserving explicit command-line or environment overrides:
-  - `JULIA_NUM_THREADS=2`
-  - `JULIA_NUM_PRECOMPILE_TASKS=1`
-  - `OPENBLAS_NUM_THREADS=1`
-  - `JULIA_IMAGE_THREADS=1`
-  - `MALLOC_ARENA_MAX=2` (caps glibc `ptmalloc2` arena fragmentation)
-  - `--gcthreads=2,0` (matches the 2 Julia threads instead of auto-sizing to 4)
-  - `--heap-size-hint=1500M` (soft GC target; warm MCP sessions tighten this to `1200M`)
-- Run `bash verify.sh` (which calls [check.sh](check.sh)) to verify defaults, overrides, `configure.py undo`/`apply` round-trips, and `cpu_report()`. Original pre-patch launcher backups remain in `logs/julia.original` and `logs/update-julia.sh.original`.
-
-## Agent harness patches (`~/.agents`)
-
-Canonical diffs targeting `patrickm663/agent-skills` live under `patches/agent-skills/`:
-
-- [01-julia-mcp-termux-resilience.patch](patches/agent-skills/01-julia-mcp-termux-resilience.patch) — adds env-configurable defaults to `julia_mcp_server.py` (Termux: shared per-config warm daemon across conversations and subagents via `JULIA_MCP_SHARED_DAEMON`, 180 s default timeout, LRU cap of 2 sessions, 900 s idle TTL reaper, 120 s idle `GC.gc(true)` + `malloc_trim(0)` shrink, `1200M` heap hint, `-O1` warm sessions, big-core `taskset` pinning for 1–2 thread workers via `JULIA_MCP_BIG_CORES`, `OPENBLAS_NUM_THREADS=1`, `JULIA_IMAGE_THREADS=1`, `MALLOC_ARENA_MAX=2`; Arch Linux: unchanged). Also enables `Base.exit_on_sigint(false)` so execution timeouts send `SIGINT` first to preserve the warm session, reports `VmRSS` and `idle_s` in `julia_list_sessions`, exposes `--daemon-status` / `--daemon-stop`, and flags `SIGKILL` (`returncode=-9`/`137`) as likely Android LMK/OOM kills.
-- [02-sciml-termux-workbench-alignment.patch](patches/agent-skills/02-sciml-termux-workbench-alignment.patch) — exports `OPENBLAS_NUM_THREADS=1`, `JULIA_IMAGE_THREADS=1`, and `MALLOC_ARENA_MAX=2` in `scripts/julia-sciml-run.sh`, adds `--big-cores`, `--cpus <mask>`, and `--compile-min` flags, and updates `SKILL.md` to match versioned `LuxLib` copies, GC/depot hygiene, and `PrecompileTools.jl` guidance.
-- [03-julia-sciml-quiet-pkg-gc-and-compile-min.patch](patches/agent-skills/03-julia-sciml-quiet-pkg-gc-and-compile-min.patch) — adds `gc` (`Pkg.gc`) to `quiet_pkg.jl`, blocks unredirected `Pkg.gc()` in `guard_bash.py`, and recommends `--compile=min --startup-file=no` for one-shot `Pkg` runs.
-
-Manage and test them from this repository:
+## Quick start (clean Termux install)
 
 ```sh
-python3 -B scripts/apply_agent_skills.py status
-python3 -B scripts/apply_agent_skills.py verify
-python3 -B scripts/apply_agent_skills.py apply
-python3 -B -m unittest -v scripts/test_agent_skills_patches.py
+# 1. Install Termux glibc and prerequisites (glibc-runner also wires up DNS/hosts)
+pkg update && pkg install -y glibc-repo
+pkg install -y glibc-runner patchelf curl tar python util-linux git
+
+# 2. Clone this repo and install the latest stable Julia
+git clone https://github.com/patrickm663/JuliaTermux.git ~/research/JuliaTermux
+cd ~/research/JuliaTermux
+./update-julia.sh
+
+# 3. Add ~/.local/bin to your PATH (save this line in ~/.bashrc or ~/.zshrc)
+export PATH="$HOME/.local/bin:$PATH"
+
+# Verify your install and defaults
+julia --version
+python3 -B scripts/doctor.py --probe-julia
 ```
 
-Use `undo` instead of `apply` to reverse the patches cleanly.
+`update-julia.sh` verifies the official tarball's SHA-256 checksum, patches ELF binaries for `$PREFIX/glibc/lib`, creates the `~/.local/bin/julia` wrapper with the tuned defaults below, and checks that `Downloads` and `Pkg` work.
 
-## `LuxLib` Android workaround and weekly watch
+- Check for a newer release: `./update-julia.sh --check`
+- Upgrade while keeping older versions: `./update-julia.sh --keep-old`
+- Install a specific release: `./update-julia.sh --version 1.13.6`
 
-Upstream `LuxLib` probes `Sys.cpu_info()` at load time, which throws `IOError: uv_cpu_info: permission denied (EACCES)` under Android SELinux. Prepare a standalone patched copy without editing the package cache (Python 3.11+):
+*(Optional)* For iterative editing and fast package tests, install `Revise` and `ReTestItems` in your default Julia environment.
+
+## What gets tuned (and how to override or undo)
+
+[defaults.sh](defaults.sh) adds safe, reversible defaults to `~/.local/bin/julia` and `~/update-julia.sh`:
+
+| Setting | Default | Why it helps on Android |
+|---|---|---|
+| `JULIA_NUM_THREADS` | `2` | Matches the 2 fast big cores on typical 6+2 SoCs without saturating RAM |
+| `OPENBLAS_NUM_THREADS` | `1` | Stops OpenBLAS from spawning 8 extra threads alongside Julia workers |
+| `JULIA_NUM_PRECOMPILE_TASKS` | `1` | Prevents parallel precompilation workers from triggering OOM kills |
+| `JULIA_IMAGE_THREADS` | `1` | Limits parallel LLVM code-generation memory spikes |
+| `MALLOC_ARENA_MAX` | `2` | Caps glibc `ptmalloc2` arena fragmentation and RSS bloat |
+| `--gcthreads` | `2,0` | Matches the 2 Julia threads instead of auto-sizing to 4 mark threads |
+| `--heap-size-hint` | `1500M` | Soft GC target that keeps typical workloads inside physical RAM |
+
+Override any setting for a single command using environment variables or Julia CLI flags (explicit flags always win):
+
+```sh
+JULIA_NUM_THREADS=4 JULIA_HEAP_SIZE_HINT=2G julia my_script.jl
+julia --threads=8 --gcthreads=4,0 my_sweep.jl
+```
+
+Apply, check, or remove the defaults block without reinstalling Julia:
+
+```sh
+python3 -B configure.py apply   # apply or upgrade defaults
+python3 -B configure.py undo    # remove defaults completely
+bash verify.sh                  # test defaults, overrides, and cpu.jl
+```
+
+## Fixing `LuxLib` / `Lux.jl` on Android
+
+If `using Lux` or `using LuxLib` fails with `IOError: uv_cpu_info: permission denied (EACCES)`, create a standalone patched copy without touching Julia's package cache:
 
 ```sh
 python3 apply_luxlib.py ~/.julia/packages/LuxLib/<slug> --versioned
 ```
 
-For `1.16.0` this creates `~/.julia/dev/LuxLib-1.16.0` (omit `--versioned` for the legacy `~/.julia/dev/LuxLib` path). It wraps only the known CPU probe in `try ... catch "unknown"`, removes the monorepo sibling `[sources]` entries, and fails safely if the upstream layout changes. Run `python3 -B -m unittest -v test_luxlib` to verify compatibility cases. Historical diffs remain in `patches/LuxLib-1.16.0/`.
+For `1.16.0` this creates `~/.julia/dev/LuxLib-1.16.0` (omit `--versioned` for `~/.julia/dev/LuxLib`). Then develop that copy in your project before adding `Lux`:
 
-[LuxLib upstream watch](.github/workflows/upstream-watch.yml) runs Mondays at 08:17 SAST (06:17 UTC) on Ubuntu to test the latest stable registered release and open or refresh a review issue on failure or skipped CPU edits.
+```julia
+using Pkg
+Pkg.develop(path=expanduser("~/.julia/dev/LuxLib-1.16.0"))
+```
 
-## Cold-start acceleration (`PrecompileTools.jl`)
+The helper wraps only the known `Sys.cpu_info()` probe in `try ... catch "unknown"`, removes monorepo sibling `[sources]` entries, and stops safely if upstream changes shape. Run `python3 -B -m unittest -v test_luxlib` to verify compatibility cases.
 
-Instead of `PackageCompiler.jl`, [native/](native/) packages [DecayLab.jl](DecayLab.jl) as `TermuxDecay` with `PrecompileTools.@compile_workload` so Julia 1.13 caches a native `.so` package image (built in 34.2 s). [native/compare.py](native/compare.py) compares `stock` (`-O2`), `-O1`, and `native` under `taskset`, `OPENBLAS_NUM_THREADS=1`, `JULIA_IMAGE_THREADS=1`, and shared PID-refcounted wake locks.
+[LuxLib upstream watch](.github/workflows/upstream-watch.yml) runs Mondays at 08:17 SAST (06:17 UTC) on Ubuntu to test the latest registered release and open or refresh a review issue if the patch is skipped or fails.
 
-Each run checks the analytic endpoint and `ForwardDiff` gradient for `u′ = -ku`, `u(0) = 1`, fits 256 synthetic rates to `0.7` within `0.001`, and verifies every fitted rate matches the first stock run (`max_abs_diff = 0.0`).
+## Measured results (`aarch64` Android, Julia 1.13.6)
 
-### Launch latency (`native-launch.csv`, 2 threads, `0-7`, 3 runs per mode)
+### 1. Native `PrecompileTools.jl` cuts cold start nearly 4×
+
+Using `PrecompileTools.@compile_workload` beats `PackageCompiler.jl` on Julia 1.13 Termux — no brittle linker flags, ~34 s build time, and **123 MiB lower peak RSS** ([results/native-launch.csv](results/native-launch.csv), 2 threads, 3 runs per mode, `max_abs_diff = 0.0`):
 
 | Mode | Median launch-to-result | vs stock | Median warm batch | Median peak RSS |
 |---|---:|---:|---:|---:|
 | `stock` (`-O2`) | 14.10 s | — | 186 ms | 505 MiB |
 | `O1` (`-O1`) | 10.68 s | −24.3% | 201 ms | 510 MiB |
-| `native` (`PrecompileTools.jl`) | 3.58 s | −74.6% (~3.9× faster) | 248 ms | 382 MiB (−123 MiB) |
+| `native` (`PrecompileTools.jl`) | **3.58 s** | **−74.6% (~3.9× faster)** | 248 ms | **382 MiB (−123 MiB)** |
 
-A cold `ReTestItems` run on [native/test/decay_test.jl](native/test/decay_test.jl) completed in 4.6 s (2.4 s test execution, 2/2 assertions passed) using the native package image.
+Reproduce with `python3 -B benchmarks/native/compare.py`.
 
-### CPU affinity sweep (`native-affinity.csv`, `native` mode, 6×2.0 GHz + 2×2.2 GHz CPU)
+### 2. Pin 1–2 thread jobs to big cores; let 4–8 threads use all cores
+
+On a 6×2.0 GHz + 2×2.2 GHz SoC, pinning 2 threads to the two big cores (`6-7`) cuts warm batch time by **29%**, while 4–8 threads scale up to **3.4× faster** when all 8 cores (`0-7`) are available ([results/native-affinity.csv](results/native-affinity.csv)):
 
 | Julia threads | `0-7` warm batch | `0-7` peak RSS | `6-7` warm batch | `6-7` peak RSS |
 |---:|---:|---:|---:|---:|
 | 1 | 376 ms | 379 MiB | 374 ms | 381 MiB |
-| 2 | 250 ms | 382 MiB | 177 ms | 382 MiB |
+| 2 | 250 ms | 382 MiB | **177 ms** | 382 MiB |
 | 4 | 129 ms | 386 MiB | 195 ms | 385 MiB |
-| 8 | 110 ms | 390 MiB | 188 ms | 387 MiB |
+| 8 | **110 ms** | 390 MiB | 188 ms | 387 MiB |
 
-Two threads is the best default when Android restricts background cpusets to the two 2.2 GHz cores (`6-7`), while 4–8 threads scale up to 3.4× faster when all eight cores (`0-7`) are available. Earlier exploratory datasets remain at [baseline.csv](baseline.csv), [session_latency.csv](session_latency.csv), and [opt-comparison.csv](opt-comparison.csv).
+### 3. `MALLOC_ARENA_MAX=2` + `--gcthreads=2,0` + `malloc_trim(0)`
 
-## GC and glibc allocator tuning (`gc-comparison.csv`)
-
-[scripts/gc_compare.py](scripts/gc_compare.py) runs [scripts/gc_bench.jl](scripts/gc_bench.jl) (multi-threaded array churn mixed with `TermuxDecay.DecayLab.check()`, 2 threads, 2 interleaved repeats) across `MALLOC_ARENA_MAX`, `--gcthreads`, and `ccall(:malloc_trim, Cint, (Csize_t,), 0)`:
+Under multi-threaded array churn mixed with ODE + `ForwardDiff` solves, capping glibc arenas and matching GC threads to Julia threads was both fastest and lowest-peak, while `malloc_trim(0)` returned **73.1 MiB** (up to 102 MiB) of freed arena pages back to Android ([results/gc-comparison.csv](results/gc-comparison.csv)):
 
 | Config | Median elapsed | Median GC % | Median peak RSS | RSS after GC → `malloc_trim(0)` | Reclaimed |
 |---|---:|---:|---:|---:|---:|
 | `baseline` (auto GC, default arenas) | 1.604 s | 20.7% | 551.4 MiB | 390.8 → 358.8 MiB | 32.1 MiB |
 | `arena2_auto` (`MALLOC_ARENA_MAX=2`) | 1.478 s | 20.3% | 550.7 MiB | 382.3 → 357.8 MiB | 24.6 MiB |
-| `arena2_gc2_0` (`MALLOC_ARENA_MAX=2`, `--gcthreads=2,0`) | **1.453 s** | 19.5% | **546.8 MiB** | 431.3 → 358.2 MiB | **73.1 MiB** |
+| **`arena2_gc2_0` (`MALLOC_ARENA_MAX=2`, `--gcthreads=2,0`)** | **1.453 s** | 19.5% | **546.8 MiB** | 431.3 → 358.2 MiB | **73.1 MiB** |
 | `arena2_gc2_1` (`MALLOC_ARENA_MAX=2`, `--gcthreads=2,1`) | 1.576 s | 18.7% | 551.9 MiB | 424.9 → 358.0 MiB | 66.9 MiB |
 | `arena2_gc1_0` (`MALLOC_ARENA_MAX=2`, `--gcthreads=1,0`) | 1.658 s | 26.6% | 557.3 MiB | 372.5 → 358.0 MiB | 14.5 MiB |
 
-`MALLOC_ARENA_MAX=2` with `--gcthreads=2,0` was the fastest (−9.4% vs baseline) with the lowest peak RSS, and `malloc_trim(0)` consistently returned freed glibc arena pages back to Android (median 73.1 MiB reclaimed on the winning config, up to 102 MiB).
+Reproduce with `python3 -B benchmarks/gc_compare.py`. Earlier exploratory runs live in [results/baseline.csv](results/baseline.csv), [results/session_latency.csv](results/session_latency.csv), and [results/opt-comparison.csv](results/opt-comparison.csv).
 
-## Optional shell-only warm worker (`jwarm`)
+## Using with coding agents (optional)
 
-For agentic sessions, use the persistent `Revise.jl`-backed `julia_mcp_server.py` rather than `jwarm`. When you need a trusted, non-interactive warm worker purely from the shell, [jwarm](jwarm) runs [scripts/worker.jl](scripts/worker.jl) over a private Unix socket under `~/.cache/jwarm-*`, with per-project isolation, automatic idle shutdown (`--idle`, default 600 s), optional `--revise`, manifest staleness detection, shared PID-refcounted Termux wake locks, and an optional [.jwarm.jl](.jwarm.jl) hook:
+If you use [`patrickm663/agent-skills`](https://github.com/patrickm663/agent-skills) (`~/.agents`), this repository serves as the Termux source of truth for its Julia harness patches under `patches/agent-skills/` (all Termux defaults stay neutral on Arch Linux):
+
+- **`01-julia-mcp-termux-resilience.patch`** — shared per-config warm MCP daemon across conversations and subagents (`JULIA_MCP_SHARED_DAEMON=1`, `--daemon-status` / `--daemon-stop`), big-core pinning (`JULIA_MCP_BIG_CORES`), 180 s timeout with `SIGINT` soft recovery, LRU cap of 2 sessions, 120 s idle `GC.gc(true)` + `malloc_trim(0)`, 900 s idle eviction, `1200M` heap hint, `-O1` warm sessions, `VmRSS` reporting, and `SIGKILL` LMK/OOM diagnostics.
+- **`02-sciml-termux-workbench-alignment.patch`** — exports `OPENBLAS_NUM_THREADS=1`, `JULIA_IMAGE_THREADS=1`, and `MALLOC_ARENA_MAX=2` in `julia-sciml-run.sh`, adds `--big-cores`, `--cpus <mask>`, and `--compile-min`, and aligns `SKILL.md` with versioned `LuxLib` and `PrecompileTools.jl`.
+- **`03-julia-sciml-quiet-pkg-gc-and-compile-min.patch`** — adds `gc` (`Pkg.gc`) to `quiet_pkg.jl`, blocks unredirected `Pkg.gc()` in `guard_bash.py`, and recommends `--compile=min --startup-file=no` for one-shot `Pkg` runs.
+
+Apply and verify everything in one command (skips `~/.agents` steps automatically if `~/.agents` is not cloned):
 
 ```sh
-./jwarm --project . start
-./jwarm --project . status
-./jwarm --project . -e 'println(length(DecayLab.check()))'
-python3 -B scripts/check_worker.py
-./jwarm --project . stop
+bash scripts/apply_all.sh --verify
 ```
 
-## CPU access, reviews, and archived experiments
+See [AGENTS.md](AGENTS.md) if you are an AI agent working in this repository.
 
-- [cpu.jl](cpu.jl) exposes `cpu_report()` handling Android's `UV_EACCES` on `/proc/stat` cleanly without patching `Base` or `libuv`.
-- [REVIEW.md](REVIEW.md) and [REVIEW_v2.md](REVIEW_v2.md) record the original review and the agentic-workflow revision.
-- [archive/README.md](archive/README.md) documents the retired `PackageCompiler.jl` (`archive/sysimage/`) and REPL (`archive/startup.jl`) experiments.
+For standalone terminal scripting without MCP, [jwarm](jwarm) provides an optional shell-only warm worker with idle shutdown, optional `--revise`, and shared wake locks:
+
+```sh
+./jwarm --project benchmarks start
+./jwarm --project benchmarks -e 'println(length(DecayLab.check()))'
+python3 -B scripts/check_worker.py
+./jwarm --project benchmarks stop
+```
+
+## Troubleshooting
+
+- **`julia: command not found`** — make sure `export PATH="$HOME/.local/bin:$PATH"` is in `~/.bashrc` or `~/.zshrc` and restart your shell.
+- **`IOError: uv_cpu_info: permission denied (EACCES)`** — use [cpu.jl](cpu.jl) for your own code, or patch `LuxLib` with `apply_luxlib.py --versioned`.
+- **Precompilation gets killed (OOM / `SIGKILL`)** — avoid meta-packages like full `DifferentialEquations.jl` (prefer modular sub-packages such as `OrdinaryDiffEqTsit5`), keep `JULIA_NUM_PRECOMPILE_TASKS=1`, and check available memory with `python3 -B scripts/doctor.py --check-depot`.
+- **Want to go back to unmodified defaults?** — run `python3 -B configure.py undo` (keeps Julia installed).
+
+## Repository layout
+
+```text
+JuliaTermux/
+├── AGENTS.md                  # Instructions for coding agents editing this repo
+├── LICENSE                    # MIT License
+├── update-julia.sh            # Official Julia installer & updater (glibc + patchelf)
+├── defaults.sh                # Canonical launcher defaults block
+├── configure.py               # Apply/undo defaults on ~/.local/bin/julia & ~/update-julia.sh
+├── check.sh / verify.sh       # Host launcher default, override & CPU probe checks
+├── cpu.jl                     # Safe Android /proc/stat UV_EACCES CPU metadata helper
+├── apply_luxlib.py            # Standalone LuxLib SELinux workaround patcher
+├── test_luxlib.py             # Unit tests for apply_luxlib.py
+├── jwarm                      # Optional shell-only Unix-socket warm Julia worker
+├── patches/
+│   ├── LuxLib-1.16.0/         # Historical LuxLib diffs
+│   └── agent-skills/          # Canonical patches for ~/.agents (patrickm663/agent-skills)
+├── scripts/
+│   ├── apply_all.sh           # Apply defaults (+ ~/.agents if present) & verify
+│   ├── apply_agent_skills.py  # status | apply | undo | verify for ~/.agents patches
+│   ├── test_agent_skills_patches.py
+│   ├── doctor.py              # Health check for launcher, patches, LuxLib, RAM, depot
+│   ├── worker.jl / check_worker.py
+│   └── check_upstream.jl / check_cpu.jl
+├── benchmarks/                # Synthetic SciML ODE + ForwardDiff, PrecompileTools & GC suite
+└── results/                   # Measured CSV outputs referenced above
+```
+
+## License
+
+Released under the [MIT License](LICENSE).
