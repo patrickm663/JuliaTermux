@@ -164,6 +164,15 @@ def check_shared_daemon() -> None:
     if not socks:
         report("OK", "shared MCP daemon", "none (starts on demand)")
         return
+    probe_bin = Path.home() / ".local" / "bin" / "julia-daemon-probe"
+    if probe_bin.is_file() and os.access(probe_bin, os.X_OK):
+        res = subprocess.run(
+            [str(probe_bin)],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            report("OK", "shared MCP daemon", res.stdout.strip())
+            return
     mcp_script = AGENTS / "julia-sciml" / "scripts" / "julia_mcp_server.py"
     if not mcp_script.is_file():
         report("WARN", "shared MCP daemon", f"{len(socks)} socket(s) present, script missing")
@@ -184,6 +193,11 @@ def check_zig_shim() -> None:
         report("OK", "Zig uv_cpu_info shim", f"built at {so} (opt-in: JULIA_TERMUX_CPUINFO_SHIM=1)")
     else:
         report("OK", "Zig uv_cpu_info shim", "not built (optional: bash shim/build.sh)")
+    probe = Path.home() / ".local" / "bin" / "julia-daemon-probe"
+    if probe.is_file():
+        report("OK", "Zig daemon probe", f"built at {probe}")
+    else:
+        report("OK", "Zig daemon probe", "not built (optional: bash zig/build_daemon_probe.sh)")
 
 
 def check_live_julia() -> None:
