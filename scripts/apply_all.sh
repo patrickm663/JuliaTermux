@@ -53,6 +53,10 @@ if [[ "$VERIFY" -eq 1 ]]; then
     echo "==> Running optional Zig shim tests"
     python3 -B -m unittest discover -s shim -p 'test_*.py' -v > logs/test-shim.log 2>&1
     tail -n 5 logs/test-shim.log
+
+    echo "==> Running optional Zig tools tests"
+    python3 -B -m unittest discover -s zig -p 'test_*.py' -v > logs/test-zig-tools.log 2>&1
+    tail -n 5 logs/test-zig-tools.log
   fi
 
   if [[ "$HAS_AGENTS" -eq 1 ]]; then

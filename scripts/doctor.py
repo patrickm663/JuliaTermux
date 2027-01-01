@@ -184,6 +184,11 @@ def check_zig_shim() -> None:
         report("OK", "Zig uv_cpu_info shim", f"built at {so} (opt-in: JULIA_TERMUX_CPUINFO_SHIM=1)")
     else:
         report("OK", "Zig uv_cpu_info shim", "not built (optional: bash shim/build.sh)")
+    csv_so = Path.home() / ".local" / "lib" / "libtermux_fast_csv.so"
+    if csv_so.is_file():
+        report("OK", "Zig FastCSV loader", f"built at {csv_so}")
+    else:
+        report("OK", "Zig FastCSV loader", "not built (optional: bash zig/build.sh)")
 
 
 def check_live_julia() -> None:
