@@ -277,13 +277,15 @@ def probe_julia() -> None:
         return
     line = res.stdout.strip().splitlines()[-1]
     ver, threads, blas, img, pre, arena, nmark, nsweep, heap, revise = line.split("|")
-    expected = ("2", "1", "1", "1", "2", "2", "0", "1500", "true")
-    actual = (threads, blas, img, pre, arena, nmark, nsweep, heap, revise)
+    expected = ("2", "1", "1", "1", "2", "2", "0", "1500")
+    actual = (threads, blas, img, pre, arena, nmark, nsweep, heap)
     detail = (
         f"Julia={ver} threads={threads} blas={blas} img={img} precompile={pre} "
         f"arena={arena} gc={nmark},{nsweep} heap={heap}MiB revise={revise}"
     )
     report("OK" if actual == expected else "FAIL", "julia probe", detail)
+    if revise != "true":
+        report("WARN", "Revise.jl", "not installed in default environment (optional for warm MCP sessions)")
 
 
 def main() -> int:

@@ -17,8 +17,17 @@ BLOCK_RE = re.compile(
 )
 
 changes = []
+wrapper_path = Path.home() / ".local/bin/julia"
+if not wrapper_path.is_file():
+    raise SystemExit(
+        f"Julia wrapper not found at {wrapper_path}. Run ./update-julia.sh first."
+    )
+
 for name, shell in [("update-julia.sh", "bash"), (".local/bin/julia", "sh")]:
     path = Path.home() / name
+    if not path.is_file():
+        print(f"Skipping absent {path}")
+        continue
     content = path.read_text()
     snippet = block.replace("$", r"\$") if shell == "bash" else block
     if len(BLOCK_RE.findall(content)) != 1:

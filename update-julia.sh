@@ -90,8 +90,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Preflight checks
+TERMUX_PREREQ_HINT="On Termux, run: pkg update && pkg install -y glibc-repo && pkg install -y glibc-runner patchelf curl tar python util-linux git"
 for cmd in curl tar sha256sum patchelf python3; do
-  command -v "$cmd" >/dev/null 2>&1 || die "Required command not found: $cmd"
+  command -v "$cmd" >/dev/null 2>&1 || die "Required command not found: $cmd ($TERMUX_PREREQ_HINT)"
 done
 
 MACHINE="$(uname -m)"
@@ -111,8 +112,8 @@ case "$MACHINE" in
     ;;
 esac
 
-[[ -d "$GLIBC_LIB" ]] || die "Termux glibc library directory not found: $GLIBC_LIB"
-[[ -x "$GLIBC_LOADER" ]] || die "Termux glibc loader not found or not executable: $GLIBC_LOADER"
+[[ -d "$GLIBC_LIB" ]] || die "Termux glibc library directory not found: $GLIBC_LIB ($TERMUX_PREREQ_HINT)"
+[[ -x "$GLIBC_LOADER" ]] || die "Termux glibc loader not found or not executable: $GLIBC_LOADER ($TERMUX_PREREQ_HINT)"
 
 # Fetch release metadata
 log "Fetching Julia release metadata..."
@@ -313,3 +314,10 @@ if [[ "$KEEP_OLD" -eq 0 ]]; then
 fi
 
 log "Done! Active Julia is now $TARGET_VERSION."
+case ":$PATH:" in
+  *":$BIN_DIR:"*) ;;
+  *)
+    log "Note: $BIN_DIR is not on PATH. Add this to ~/.bashrc or ~/.zshrc:"
+    printf '  export PATH="$HOME/.local/bin:$PATH"\n'
+    ;;
+esac

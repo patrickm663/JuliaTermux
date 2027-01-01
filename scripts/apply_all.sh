@@ -17,11 +17,20 @@ for arg in "$@"; do
   esac
 done
 
+HAS_AGENTS=0
+if [[ -d "$HOME/.agents/.git" ]]; then
+  HAS_AGENTS=1
+fi
+
 echo "==> Applying host launcher defaults"
 python3 -B configure.py apply
 
-echo "==> Applying ~/.agents patches"
-python3 -B scripts/apply_agent_skills.py apply
+if [[ "$HAS_AGENTS" -eq 1 ]]; then
+  echo "==> Applying ~/.agents patches"
+  python3 -B scripts/apply_agent_skills.py apply
+else
+  echo "==> Skipping ~/.agents patches (~/.agents git repo not present)"
+fi
 
 echo "==> Running doctor"
 python3 -B scripts/doctor.py
@@ -32,16 +41,18 @@ if [[ "$VERIFY" -eq 1 ]]; then
   bash verify.sh > logs/verify-all.log 2>&1
   tail -n 10 logs/verify-all.log
 
-  echo "==> Verifying ~/.agents patch round-trip"
-  python3 -B scripts/apply_agent_skills.py verify
-
   echo "==> Running LuxLib patcher tests"
   python3 -B -m unittest -v test_luxlib > logs/test-luxlib.log 2>&1
   tail -n 5 logs/test-luxlib.log
 
-  echo "==> Running agent-skills patch tests"
-  python3 -B -m unittest -v scripts/test_agent_skills_patches.py > logs/test-agent-skills.log 2>&1
-  tail -n 10 logs/test-agent-skills.log
+  if [[ "$HAS_AGENTS" -eq 1 ]]; then
+    echo "==> Verifying ~/.agents patch round-trip"
+    python3 -B scripts/apply_agent_skills.py verify
+
+    echo "==> Running agent-skills patch tests"
+    python3 -B -m unittest -v scripts/test_agent_skills_patches.py > logs/test-agent-skills.log 2>&1
+    tail -n 10 logs/test-agent-skills.log
+  fi
 fi
 
 echo "==> Done"
