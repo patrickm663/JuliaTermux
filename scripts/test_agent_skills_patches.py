@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import os
 import shutil
 import signal
@@ -17,6 +18,8 @@ sys.dont_write_bytecode = True
 
 AGENTS = Path.home() / ".agents"
 MCP_PATH = AGENTS / "julia-sciml" / "scripts" / "julia_mcp_server.py"
+GUARD_PATH = AGENTS / "julia-sciml" / "scripts" / "guard_bash.py"
+QUIET_PKG_PATH = AGENTS / "julia-sciml" / "scripts" / "quiet_pkg.jl"
 RUNNER_PATH = AGENTS / "skills" / "sciml-termux-workbench" / "scripts" / "julia-sciml-run.sh"
 JULIA_BIN = Path.home() / ".local" / "bin" / "julia"
 
@@ -74,6 +77,7 @@ class ConfigAndEvictionTests(unittest.TestCase):
         self.assertEqual(termux["sigint_grace"], 3.0)
         self.assertEqual(termux["heap_size_hint"], "1200M")
         self.assertEqual(termux["opt_level"], "1")
+        self.assertTrue(termux["big_cores"])
 
         arch = self.mcp.resolve_runtime_config(env={}, is_termux=False)
         self.assertEqual(arch["default_timeout"], 60.0)
@@ -83,6 +87,7 @@ class ConfigAndEvictionTests(unittest.TestCase):
         self.assertEqual(arch["sigint_grace"], 3.0)
         self.assertIsNone(arch["heap_size_hint"])
         self.assertIsNone(arch["opt_level"])
+        self.assertFalse(arch["big_cores"])
 
         over = self.mcp.resolve_runtime_config(
             env={
@@ -93,6 +98,7 @@ class ConfigAndEvictionTests(unittest.TestCase):
                 "JULIA_MCP_SIGINT_GRACE": "5",
                 "JULIA_MCP_HEAP_SIZE_HINT": "off",
                 "JULIA_MCP_OPT_LEVEL": "",
+                "JULIA_MCP_BIG_CORES": "0",
             },
             is_termux=True,
         )
@@ -103,6 +109,7 @@ class ConfigAndEvictionTests(unittest.TestCase):
         self.assertEqual(over["sigint_grace"], 5.0)
         self.assertIsNone(over["heap_size_hint"])
         self.assertIsNone(over["opt_level"])
+        self.assertFalse(over["big_cores"])
 
         opt_off = self.mcp.resolve_runtime_config(
             env={"JULIA_MCP_OPT_LEVEL": "off"}, is_termux=True
@@ -186,6 +193,53 @@ class ConfigAndEvictionTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_cpu_list_and_big_core_detection(self) -> None:
+        self.assertEqual(self.mcp._parse_cpu_list("0-3,6-7"), {0, 1, 2, 3, 6, 7})
+        self.assertEqual(self.mcp._requested_threads(("--threads=2",), {}), 2)
+        self.assertEqual(self.mcp._requested_threads(("-t", "4"), {}), 4)
+        self.assertEqual(self.mcp._requested_threads(("--threads=auto",), {}), 999)
+        self.assertEqual(self.mcp._requested_threads((), {"JULIA_NUM_THREADS": "1,1"}), 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "cpu"
+            status = Path(tmp) / "status"
+            for i in range(8):
+                freq_dir = root / f"cpu{i}" / "cpufreq"
+                freq_dir.mkdir(parents=True)
+                (freq_dir / "cpuinfo_max_freq").write_text("2200000\n" if i >= 6 else "2000000\n")
+            status.write_text("Cpus_allowed_list:\t0-7\n")
+            self.assertEqual(self.mcp._detect_big_cores(root, status), [6, 7])
+
+            status.write_text("Cpus_allowed_list:\t0-6\n")
+            self.assertEqual(self.mcp._detect_big_cores(root, status), [6])
+
+            for i in range(8):
+                (root / f"cpu{i}" / "cpufreq" / "cpuinfo_max_freq").write_text("3000000\n")
+            self.assertEqual(self.mcp._detect_big_cores(root, status), [])
+
+    def test_guard_bash_pkg_gc_and_quiet_pkg_hint(self) -> None:
+        deny_payload = json.dumps({
+            "tool_name": "Bash",
+            "tool_input": {"command": "julia -e 'using Pkg; Pkg.gc()'"},
+        })
+        denied = subprocess.run(
+            [sys.executable, "-B", str(GUARD_PATH), "--agent", "claude"],
+            input=deny_payload, capture_output=True, text=True, check=True,
+        )
+        data = json.loads(denied.stdout)
+        self.assertEqual(data["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("--compile=min", data["hookSpecificOutput"]["permissionDecisionReason"])
+
+        allow_payload = json.dumps({
+            "tool_name": "Bash",
+            "tool_input": {"command": f"julia --compile=min --startup-file=no {QUIET_PKG_PATH} gc"},
+        })
+        allowed = subprocess.run(
+            [sys.executable, "-B", str(GUARD_PATH), "--agent", "claude"],
+            input=allow_payload, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(allowed.stdout), {})
+
 
 class LiveJuliaIntegrationTests(unittest.TestCase):
     @classmethod
@@ -217,6 +271,35 @@ class LiveJuliaIntegrationTests(unittest.TestCase):
         self.assertIn("image_threads=1", proc.stderr)
         self.assertIn("malloc_arena=2", proc.stderr)
 
+    def test_runner_big_cores_and_compile_min(self) -> None:
+        proc = subprocess.run(
+            [
+                "bash",
+                str(RUNNER_PATH),
+                "--big-cores",
+                "--compile-min",
+                "--wake-lock",
+                "--eval",
+                'println(match(r"Cpus_allowed_list:\\s*(\\S+)", read("/proc/self/status", String)).captures[1])',
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        )
+        self.assertEqual(proc.stdout.strip(), "6-7")
+        self.assertIn("cpus=6,7", proc.stderr)
+
+    def test_quiet_pkg_status_compile_min(self) -> None:
+        proc = subprocess.run(
+            [str(JULIA_BIN), "--compile=min", "--startup-file=no", str(QUIET_PKG_PATH), "status"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        )
+        self.assertIn("Project deps", proc.stdout)
+
     def test_mcp_live_opt_env_sigint_rss_and_sigkill(self) -> None:
         has_wake = bool(shutil.which("termux-wake-lock") and shutil.which("termux-wake-unlock"))
         if has_wake:
@@ -234,6 +317,7 @@ class LiveJuliaIntegrationTests(unittest.TestCase):
                     sigint_grace=5.0,
                     heap_size_hint="1200M",
                     opt_level="1",
+                    big_cores=True,
                     is_termux=True,
                 )
                 try:
@@ -244,15 +328,17 @@ class LiveJuliaIntegrationTests(unittest.TestCase):
                             'Int(Base.JLOptions().heap_size_hint ÷ (1024^2)), ",", '
                             'get(ENV, "OPENBLAS_NUM_THREADS", ""), ",", '
                             'get(ENV, "JULIA_IMAGE_THREADS", ""), ",", '
-                            'get(ENV, "MALLOC_ARENA_MAX", ""))',
+                            'get(ENV, "MALLOC_ARENA_MAX", ""), ",", '
+                            'match(r"Cpus_allowed_list:\\s*(\\S+)", read("/proc/self/status", String)).captures[1])',
                             timeout=60.0,
                         )
-                        pid_s, opt_s, heap_s, blas_s, img_s, arena_s = info.strip().split(",")
+                        pid_s, opt_s, heap_s, blas_s, img_s, arena_s, mask_s = info.strip().split(",")
                         self.assertEqual(opt_s, "1")
                         self.assertEqual(heap_s, "1200")
                         self.assertEqual(blas_s, "1")
                         self.assertEqual(img_s, "1")
                         self.assertEqual(arena_s, "2")
+                        self.assertEqual(mask_s, "6-7")
 
                         # Allocate and release ~80 MiB, then run idle trim_memory().
                         await session.execute(
@@ -285,6 +371,7 @@ class LiveJuliaIntegrationTests(unittest.TestCase):
 
                         # SIGKILL reports probable Android LMK / OOM kill.
                         assert session.process is not None
+
                         async def kill_soon() -> None:
                             await asyncio.sleep(0.5)
                             os.kill(session.process.pid, signal.SIGKILL)

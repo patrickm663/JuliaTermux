@@ -1,5 +1,5 @@
 diff --git a/julia-sciml/scripts/julia_mcp_server.py b/julia-sciml/scripts/julia_mcp_server.py
-index 9934b7b..ff41023 100755
+index 9934b7b..dfaba3a 100755
 --- a/julia-sciml/scripts/julia_mcp_server.py
 +++ b/julia-sciml/scripts/julia_mcp_server.py
 @@ -16,6 +16,7 @@ import os
@@ -10,7 +10,7 @@ index 9934b7b..ff41023 100755
  import subprocess
  import sys
  import tempfile
-@@ -23,9 +24,80 @@ import time
+@@ -23,9 +24,169 @@ import time
  import uuid
  from io import TextIOWrapper
  from pathlib import Path
@@ -25,6 +25,88 @@ index 9934b7b..ff41023 100755
 +    """Detect Android Termux environment without requiring Termux-only packages."""
 +    src = os.environ if env is None else env
 +    return bool(src.get("TERMUX_VERSION")) or "/com.termux/" in src.get("PREFIX", "")
++
++
++def _parse_cpu_list(spec: str) -> set[int]:
++    """Parse a Linux cpulist string such as '0-7' or '0,2-3'."""
++    cpus: set[int] = set()
++    for part in spec.strip().split(","):
++        part = part.strip()
++        if not part:
++            continue
++        if "-" in part:
++            start_s, end_s = part.split("-", 1)
++            start, end = int(start_s), int(end_s)
++            if end >= start:
++                cpus.update(range(start, end + 1))
++        else:
++            cpus.add(int(part))
++    return cpus
++
++
++def _detect_big_cores(
++    cpu_root: Path = Path("/sys/devices/system/cpu"),
++    status_path: Path = Path("/proc/self/status"),
++) -> list[int]:
++    """Return sorted big-core IDs on heterogeneous CPUs, or [] if uniform/unavailable."""
++    freqs: dict[int, int] = {}
++    if not cpu_root.is_dir():
++        return []
++    for entry in cpu_root.iterdir():
++        match = re.fullmatch(r"cpu(\d+)", entry.name)
++        if not match:
++            continue
++        freq_file = entry / "cpufreq" / "cpuinfo_max_freq"
++        try:
++            freqs[int(match.group(1))] = int(freq_file.read_text(encoding="utf-8").strip())
++        except (OSError, ValueError):
++            continue
++    if len(freqs) < 2 or len(set(freqs.values())) <= 1:
++        return []
++    peak = max(freqs.values())
++    big = {cpu for cpu, freq in freqs.items() if freq == peak}
++    try:
++        status = status_path.read_text(encoding="utf-8")
++        allowed_match = re.search(r"^Cpus_allowed_list:\s*(\S+)", status, re.MULTILINE)
++        if allowed_match:
++            allowed = _parse_cpu_list(allowed_match.group(1))
++            big &= allowed
++    except (OSError, ValueError):
++        pass
++    return sorted(big)
++
++
++def _parse_thread_spec(spec: str) -> int:
++    cleaned = spec.strip().lower()
++    if not cleaned:
++        return 2
++    if "auto" in cleaned:
++        return 999
++    total = 0
++    for part in cleaned.split(","):
++        try:
++            total += int(part.strip())
++        except ValueError:
++            return 2
++    return total if total > 0 else 2
++
++
++def _requested_threads(args: tuple[str, ...], env: Mapping[str, str]) -> int:
++    spec: str | None = None
++    i = 0
++    while i < len(args):
++        arg = args[i]
++        if arg.startswith("--threads="):
++            spec = arg.split("=", 1)[1]
++        elif arg in ("--threads", "-t") and i + 1 < len(args):
++            spec = args[i + 1]
++            i += 1
++        elif arg.startswith("-t") and len(arg) > 2:
++            spec = arg[2:]
++        i += 1
++    if spec is None:
++        spec = env.get("JULIA_NUM_THREADS", "")
++    return _parse_thread_spec(spec)
 +
 +
 +def resolve_runtime_config(
@@ -77,6 +159,12 @@ index 9934b7b..ff41023 100755
 +    else:
 +        opt_level = "1" if termux else None
 +
++    if "JULIA_MCP_BIG_CORES" in src:
++        raw_big = src["JULIA_MCP_BIG_CORES"].strip().lower()
++        big_cores = raw_big in ("1", "true", "yes", "on")
++    else:
++        big_cores = termux
++
 +    return {
 +        "is_termux": termux,
 +        "default_timeout": default_timeout,
@@ -86,6 +174,7 @@ index 9934b7b..ff41023 100755
 +        "sigint_grace": sigint_grace,
 +        "heap_size_hint": heap_size_hint,
 +        "opt_level": opt_level,
++        "big_cores": big_cores,
 +    }
 +
 +
@@ -93,18 +182,19 @@ index 9934b7b..ff41023 100755
  # Longer outputs keep the first 1500 and last 4500 characters; the full text is in the session log.
  MAX_OUTPUT_CHARS = 6000
  DEFAULT_JULIA_ARGS = ("--threads=2", "--startup-file=no")
-@@ -152,6 +224,10 @@ class JuliaSession:
+@@ -152,6 +313,11 @@ class JuliaSession:
          julia_args: tuple[str, ...] = DEFAULT_JULIA_ARGS,
          julia_cmd: str | None = None,
          log_file: TextIOWrapper | None = None,
 +        opt_level: str | None = None,
 +        heap_size_hint: str | None = None,
 +        sigint_grace: float = 3.0,
++        big_cores: bool | None = None,
 +        is_termux: bool | None = None,
      ) -> None:
          self.env_dir = env_dir
          self.sentinel = sentinel
-@@ -159,10 +235,31 @@ class JuliaSession:
+@@ -159,10 +325,32 @@ class JuliaSession:
          self.is_test = is_test
          self.julia_args = julia_args
          self.julia_cmd = julia_cmd
@@ -112,6 +202,7 @@ index 9934b7b..ff41023 100755
 +        self.heap_size_hint = heap_size_hint
 +        self.sigint_grace = sigint_grace
 +        self.is_termux = _is_termux() if is_termux is None else is_termux
++        self.big_cores = self.is_termux if big_cores is None else big_cores
          self.process: asyncio.subprocess.Process | None = None
          self.lock = asyncio.Lock()
 +        self.last_used = time.monotonic()
@@ -136,7 +227,7 @@ index 9934b7b..ff41023 100755
      @property
      def project_path(self) -> str:
          if self.is_test:
-@@ -194,17 +291,46 @@ class JuliaSession:
+@@ -194,17 +382,54 @@ class JuliaSession:
                  )
              executable = resolved
  
@@ -171,10 +262,18 @@ index 9934b7b..ff41023 100755
          ]
  
 +        child_env = os.environ.copy()
++        child_env.setdefault("NO_COLOR", "1")
++        child_env.setdefault("TERM", "dumb")
 +        if self.is_termux:
 +            child_env.setdefault("OPENBLAS_NUM_THREADS", "1")
 +            child_env.setdefault("JULIA_IMAGE_THREADS", "1")
 +            child_env.setdefault("MALLOC_ARENA_MAX", "2")
++
++        if self.big_cores and shutil.which("taskset"):
++            cores = _detect_big_cores()
++            nthreads = _requested_threads((*self.julia_args, *extra_flags), child_env)
++            if cores and nthreads <= len(cores):
++                cmd = ["taskset", "-c", ",".join(map(str, cores)), *cmd]
 +
          self.process = await asyncio.create_subprocess_exec(
              *cmd,
@@ -183,7 +282,7 @@ index 9934b7b..ff41023 100755
              stdin=subprocess.PIPE,
              stdout=subprocess.PIPE,
              stderr=subprocess.STDOUT,
-@@ -214,8 +340,12 @@ class JuliaSession:
+@@ -214,8 +439,12 @@ class JuliaSession:
          # Wait for Julia startup readiness
          await self._execute_raw("", timeout=120.0)
  
@@ -198,7 +297,7 @@ index 9934b7b..ff41023 100755
  
          if self.init_code:
              marker = "__JULIA_MCP_INIT_ERROR__"
-@@ -238,6 +368,8 @@ class JuliaSession:
+@@ -238,6 +467,8 @@ class JuliaSession:
          async with self.lock:
              if not self.is_alive():
                  raise RuntimeError("Julia session has died unexpectedly")
@@ -207,7 +306,7 @@ index 9934b7b..ff41023 100755
              hex_encoded = code.encode("utf-8").hex()
              wrapped = (
                  "try; Revise.revise(); catch; end;"
-@@ -249,13 +381,18 @@ class JuliaSession:
+@@ -249,13 +480,18 @@ class JuliaSession:
                  ts = time.strftime("%H:%M:%S")
                  self._log_file.write(f"[{ts}] julia> {code}\n")
                  self._log_file.flush()
@@ -228,7 +327,7 @@ index 9934b7b..ff41023 100755
          assert self.process is not None
          assert self.process.stdin is not None
          assert self.process.stdout is not None
-@@ -274,11 +411,20 @@ class JuliaSession:
+@@ -274,11 +510,20 @@ class JuliaSession:
              while True:
                  raw = await self.process.stdout.readline()
                  if not raw:
@@ -253,7 +352,7 @@ index 9934b7b..ff41023 100755
                  line = raw.decode("utf-8", errors="replace").rstrip("\n").rstrip("\r")
                  if line == self.sentinel:
                      break
-@@ -291,6 +437,33 @@ class JuliaSession:
+@@ -291,6 +536,33 @@ class JuliaSession:
              try:
                  return await asyncio.wait_for(read_until_sentinel(), timeout=timeout)
              except asyncio.TimeoutError:
@@ -287,7 +386,7 @@ index 9934b7b..ff41023 100755
                  self.process.kill()
                  await self.process.wait()
                  partial = "\n".join(lines)
-@@ -303,6 +476,26 @@ class JuliaSession:
+@@ -303,6 +575,26 @@ class JuliaSession:
                  raise RuntimeError(msg)
          return await read_until_sentinel()
  
@@ -314,7 +413,7 @@ index 9934b7b..ff41023 100755
      async def kill(self) -> None:
          if self.process is not None and self.process.returncode is None:
              try:
-@@ -315,8 +508,41 @@ class JuliaSession:
+@@ -315,8 +607,43 @@ class JuliaSession:
  
  
  class SessionManager:
@@ -330,6 +429,7 @@ index 9934b7b..ff41023 100755
 +        sigint_grace: float | None = None,
 +        heap_size_hint: Any = _UNSET,
 +        opt_level: Any = _UNSET,
++        big_cores: bool | None = None,
 +        is_termux: bool | None = None,
 +    ) -> None:
 +        cfg = resolve_runtime_config(is_termux=is_termux)
@@ -354,10 +454,11 @@ index 9934b7b..ff41023 100755
 +        self.opt_level: str | None = (
 +            cfg["opt_level"] if opt_level is _UNSET else opt_level
 +        )
++        self.big_cores: bool = cfg["big_cores"] if big_cores is None else big_cores
          self._sessions: dict[str, JuliaSession] = {}
          self._create_locks: dict[str, asyncio.Lock] = {}
          self._global_lock = asyncio.Lock()
-@@ -325,6 +551,78 @@ class SessionManager:
+@@ -325,6 +652,78 @@ class SessionManager:
          self._log_files: dict[str, TextIOWrapper] = {}
          atexit.register(self._close_logs)
  
@@ -436,7 +537,7 @@ index 9934b7b..ff41023 100755
      def _get_log_file(self, key: str) -> TextIOWrapper:
          if key not in self._log_files:
              safe_name = key.replace("/", "_").replace("\\", "_").strip("_") or "temp"
-@@ -372,6 +670,9 @@ class SessionManager:
+@@ -372,6 +771,9 @@ class SessionManager:
                  await self._sessions[key].kill()
                  del self._sessions[key]
  
@@ -446,18 +547,19 @@ index 9934b7b..ff41023 100755
              sentinel = f"__JULIA_MCP_{uuid.uuid4().hex}__"
              is_temp = env_path is None
              if is_temp:
-@@ -390,6 +691,10 @@ class SessionManager:
+@@ -390,6 +792,11 @@ class SessionManager:
                  julia_args=self.julia_args,
                  julia_cmd=julia_cmd,
                  log_file=self._get_log_file(key),
 +                opt_level=self.opt_level,
 +                heap_size_hint=self.heap_size_hint,
 +                sigint_grace=self.sigint_grace,
++                big_cores=self.big_cores,
 +                is_termux=self.is_termux,
              )
              try:
                  await session.start()
-@@ -408,13 +713,18 @@ class SessionManager:
+@@ -408,13 +815,18 @@ class SessionManager:
          return False
  
      def list_sessions(self) -> list[dict[str, Any]]:
@@ -476,7 +578,7 @@ index 9934b7b..ff41023 100755
              if session.julia_cmd is not None:
                  info["julia_cmd"] = session.julia_cmd
              if key in self._log_files:
-@@ -450,7 +760,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
+@@ -450,7 +862,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                  },
                  "timeout": {
                      "type": ["number", "null"],
@@ -485,7 +587,7 @@ index 9934b7b..ff41023 100755
                  },
                  "julia_cmd": {
                      "type": ["string", "null"],
-@@ -503,7 +813,7 @@ async def call_julia_eval(manager: SessionManager, args: dict[str, Any]) -> str:
+@@ -503,7 +915,7 @@ async def call_julia_eval(manager: SessionManager, args: dict[str, Any]) -> str:
  
      if timeout is None:
          effective_timeout: float | None = (
@@ -494,7 +596,7 @@ index 9934b7b..ff41023 100755
          )
      else:
          effective_timeout = float(timeout) if timeout > 0 else None
-@@ -552,9 +862,11 @@ async def call_julia_list_sessions(manager: SessionManager) -> str:
+@@ -552,9 +964,11 @@ async def call_julia_list_sessions(manager: SessionManager) -> str:
      for s in sessions:
          status = "alive" if s["alive"] else "dead"
          label = f"{s['env_path']} (temp)" if s["temp"] else s["env_path"]
@@ -507,7 +609,7 @@ index 9934b7b..ff41023 100755
      return "Active Julia sessions:\n" + "\n".join(lines)
  
  
-@@ -733,13 +1045,28 @@ class StdioMCPServer:
+@@ -733,13 +1147,28 @@ class StdioMCPServer:
                  await self.handle_message(msg)
  
  

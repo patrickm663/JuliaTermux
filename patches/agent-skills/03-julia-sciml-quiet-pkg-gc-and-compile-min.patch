@@ -1,0 +1,60 @@
+diff --git a/julia-sciml/scripts/guard_bash.py b/julia-sciml/scripts/guard_bash.py
+index fa63784..7dc5b2e 100755
+--- a/julia-sciml/scripts/guard_bash.py
++++ b/julia-sciml/scripts/guard_bash.py
+@@ -24,7 +24,7 @@ COLD_GATE_ALLOW = re.compile(
+     re.IGNORECASE,
+ )
+ NOISY_PKG = re.compile(
+-    r"\bjulia\b.*Pkg\.(add|up|update|resolve|instantiate|precompile|rm|develop)\s*\(",
++    r"\bjulia\b.*Pkg\.(add|up|update|resolve|instantiate|precompile|rm|develop|gc)\s*\(",
+     re.IGNORECASE | re.DOTALL,
+ )
+ HAS_LOG_REDIRECT = re.compile(
+@@ -96,7 +96,7 @@ def main() -> None:
+         quiet_pkg = Path(__file__).resolve().parent / "quiet_pkg.jl"
+         deny(
+             "Blocked unredirected Pkg stdout dump. Run "
+-            f"`julia --project=. {quiet_pkg} <action> [pkgs...]` "
++            f"`julia --compile=min --startup-file=no --project=. {quiet_pkg} <action> [pkgs...]` "
+             f"or pass `io=open(\"{log_path}\", \"w\")`.",
+             agent,
+         )
+diff --git a/julia-sciml/scripts/quiet_pkg.jl b/julia-sciml/scripts/quiet_pkg.jl
+index 1844216..fba4ea6 100644
+--- a/julia-sciml/scripts/quiet_pkg.jl
++++ b/julia-sciml/scripts/quiet_pkg.jl
+@@ -48,7 +48,7 @@ end
+ """
+     run_pkg(action::Symbol, pkgs::AbstractVector{<:AbstractString}=String[])
+ 
+-Execute a Pkg mutation (`:add`, `:rm`, `:up`, `:resolve`, `:instantiate`, `:precompile`, `:status`)
++Execute a Pkg mutation (`:add`, `:rm`, `:up`, `:resolve`, `:instantiate`, `:precompile`, `:gc`, `:status`)
+ with stdout, stderr, and Pkg IO redirected to `\$JULIA_SCIML_LOG_DIR/pkg-*.log` (default `<tempdir>/julia-sciml-logs`).
+ """
+ function run_pkg(action::Symbol, pkgs::AbstractVector{<:AbstractString}=String[])
+@@ -85,6 +85,8 @@ function run_pkg(action::Symbol, pkgs::AbstractVector{<:AbstractString}=String[]
+                     Pkg.instantiate(; io=io)
+                 elseif action == :precompile
+                     isempty(pkgs) ? Pkg.precompile(; io=io) : Pkg.precompile(collect(String, pkgs); io=io)
++                elseif action == :gc
++                    Pkg.gc(; io=io)
+                 else
+                     error("Unsupported action: $action")
+                 end
+@@ -112,13 +114,14 @@ up(pkgs::AbstractVector{<:AbstractString}=String[]) = run_pkg(:up, pkgs)
+ resolve() = run_pkg(:resolve)
+ instantiate() = run_pkg(:instantiate)
+ precompile(pkgs::AbstractVector{<:AbstractString}=String[]) = run_pkg(:precompile, pkgs)
++gc() = run_pkg(:gc)
+ status() = run_pkg(:status)
+ 
+ end # module
+ 
+ if abspath(PROGRAM_FILE) == @__FILE__
+     if isempty(ARGS)
+-        println(stderr, "Usage: julia --project=. quiet_pkg.jl <add|rm|up|resolve|instantiate|precompile|status> [pkgs...]")
++        println(stderr, "Usage: julia --compile=min --startup-file=no --project=. quiet_pkg.jl <add|rm|up|resolve|instantiate|precompile|gc|status> [pkgs...]")
+         exit(2)
+     end
+     QuietPkg.run_pkg(Symbol(ARGS[1]), ARGS[2:end])
